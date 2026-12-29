@@ -38,14 +38,15 @@ Example, the four Star Trek precons:
 Every seat gets its own headless Claude Code session, which sees only what that player could see. It uses
 your Claude Code login, so it counts toward your plan's limits. A game takes roughly 10 to 17 minutes with four running at once.
 
-Claude picks main-phase plays with their targets, modes and X, attacks, blocks and mulligans. At other times
-Forge's AI proposes a play and Claude agrees or declines, so Claude never responds with something Forge did
+Claude picks main-phase plays with their targets, modes, X and multikicker or squad counts, attacks, blocks and
+mulligans. At other times Forge's AI proposes a play and Claude agrees or declines, so Claude never responds with something Forge did
 not think of, except at the end of the turn before its own. Triggers, payments and smaller choices are Forge's.
 If Claude gives no usable answer, Forge's AI makes that decision and the recording marks it. After three in a
 row the game is stopped and counts as an error.
 
 Add `--against-forge` to compare the two: Claude plays two of the decks and Forge's AI the other two, with a
 different pair each game. Play a multiple of 12 games, so both get every deck and seat equally often.
+In games with Claude, Forge's AI may think for 30 seconds instead of 5, so a busy computer does not make it pass.
 
 `--effort medium` or `high` makes Claude think longer. The game is always recorded, and `game-NNN-claude.jsonl`
 holds every question and answer.
