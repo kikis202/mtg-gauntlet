@@ -299,6 +299,7 @@ function drawCall() {
     if (s.stack.length) kids.push(el("p", {}, `In response to ${card(s.stack[0][0]).name} from ${nameOf(s.stack[0][1])}`));
     const rows = s.considered.filter(([p]) => !picked.has(p[0] + p[1] + p[2])).map(([p, code]) => option(p[0], describe(p),
       // Forge checks the cost after this opinion and doesn't pass on the result.
+      code === "TargetingFailed" && !/target/i.test(card(p[0]).text) ? "Turned down (draw spells: usually because its hand would get too full)" :
       code === "WillPlay" ? "Liked it but didn't take it, usually because of the cost" : WHY[code] ?? code, code));
     const seen = new Set([...s.considered.map(([p]) => p[0]), ...s.chosen.map(c => c[0])]);
     const unseen = zone(at, s.player, "Hand").filter(id => !seen.has(id));
