@@ -44,6 +44,7 @@ final class Recorder {
     private static boolean broken;
     private static Decision open;
     private static int logSeen;
+    private static boolean fallbackNext;
     private static final Map<Integer, List<String>> faces = new HashMap<>();
     private static final Map<String, String> lastZones = new HashMap<>();
     // Changes not written yet. They carry over when a decision is left out.
@@ -55,6 +56,10 @@ final class Recorder {
         Player player;
         String before;
         long started;
+        String why;       // Claude's reason, when Claude decided
+        boolean fallback; // Claude should have decided, but Forge's AI had to
+        boolean helped;   // the play is Claude's, but Forge's AI chose its targets, modes or X
+        boolean failed;   // the play could not be completed and was taken back
         final Map<String, String> considered = new LinkedHashMap<>();
     }
 
@@ -86,11 +91,32 @@ final class Recorder {
             d.player = player;
             d.before = snapshot();
             d.started = System.nanoTime();
+            d.fallback = fallbackNext;
+            fallbackNext = false;
             open = d;
             return d;
         } catch (Exception e) {
             return fail(e);
         }
+    }
+
+    static synchronized void byClaude(Decision d, String why, long started) {
+        if (d != null) {
+            d.why = why;
+            d.started = started;
+        }
+    }
+
+    static synchronized void markFallback(Decision d) {
+        fallbackNext = false;
+        if (d != null) {
+            d.fallback = true;
+        }
+    }
+
+    /** The next decision was meant for Claude, but Forge's AI makes it. */
+    static synchronized void nextIsFallback() {
+        fallbackNext = true;
     }
 
     /** Called by the AI's thinking thread, which can outlive the decision it was started for. */
@@ -107,15 +133,22 @@ final class Recorder {
         }
     }
 
+    /** Leave a decision out, for example a question Claude already answered. */
+    static synchronized void discard(Decision d) {
+        if (open == d) {
+            open = null;
+        }
+    }
+
     static synchronized void endPlay(Decision d, List<SpellAbility> chosen) {
         boolean passed = chosen == null || chosen.isEmpty();
         // Forge also passes when the AI runs out of thinking time.
-        boolean outOfTime = d != null && passed
+        boolean outOfTime = d != null && passed && d.why == null
                 && System.nanoTime() - d.started >= game.getAITimeout() * 980_000_000L;
         PhaseHandler ph = game.getPhaseHandler();
         boolean ownMain = d != null && ph.getPlayerTurn() == d.player && ph.getPhase() != null
                 && ph.getPhase().isMain() && game.getStack().isEmpty();
-        if (d != null && passed && d.considered.isEmpty() && !ownMain && !outOfTime) {
+        if (d != null && passed && d.considered.isEmpty() && !ownMain && !outOfTime && d.why == null) {
             open = null; // nothing to decide: leave it out
             return;
         }
@@ -184,6 +217,9 @@ final class Recorder {
             long ms = (System.nanoTime() - d.started) / 1_000_000;
             String text = body.get(); // may write cards that are new
             line("{\"kind\":" + quote(d.kind) + ",\"player\":" + d.player.getId() + ",\"ms\":" + ms
+                    + (d.why == null ? "" : ",\"by\":\"claude\",\"why\":" + quote(d.why))
+                    + (d.fallback ? ",\"fallback\":true" : "")
+                    + (d.helped ? ",\"helped\":true" : "") + (d.failed ? ",\"failed\":true" : "")
                     + "," + d.before + changes() + "," + text + "}");
         } catch (Exception e) {
             fail(e);
@@ -364,7 +400,7 @@ final class Recorder {
         return "[" + String.join(",", items) + "]";
     }
 
-    private static String quote(String s) {
+    static String quote(String s) {
         if (s == null) {
             return "null";
         }

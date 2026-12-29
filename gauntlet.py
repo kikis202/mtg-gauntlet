@@ -4,13 +4,15 @@
     ./gauntlet.py LINK LINK LINK LINK              # 10 games, 10 at a time
     ./gauntlet.py LINK LINK LINK LINK -n 40 -j 8   # 40 games, 8 at a time
     ./gauntlet.py LINK LINK LINK LINK --record     # also record the AI's decisions
+    ./gauntlet.py LINK LINK LINK LINK --claude haiku -n 4 -j 4   # Claude plays all four decks
 
-Forge's built-in AI plays every seat of a four-player Commander game.
+Forge's built-in AI plays every seat of a four-player Commander game, unless --claude names a model.
 """
 import argparse
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -135,6 +137,10 @@ def play(game, args, jar, out):
                "-Dsentry.enabled=false"]  # no crash reports to Forge's server
         if args.record:
             cmd += [f"-Dgauntlet.record={log_path.with_suffix('.jsonl')}"]
+        if args.claude:
+            # Java starts this in its own process group, so stop_all() and the time limit end it too.
+            cmd += ["-Dgauntlet.claude=" + "\n".join([sys.executable, str(ROOT / "claude_player.py"), args.claude,
+                                                     args.effort, str(claude_stats(log_path))])]
         cmd += ["-cp", f"{RECORDER}:{jar}" if args.record else str(jar), "forge.view.Main",
                 "sim", "-f", "commander", "-D", str(out / "decks"),
                 "-d", *[f"deck{s + 1}.dck" for s in seats],
@@ -143,7 +149,8 @@ def play(game, args, jar, out):
             if stopping.is_set():
                 return None
             proc = subprocess.Popen(cmd, cwd=FORGE, stdout=log, stderr=subprocess.STDOUT,
-                                    stdin=subprocess.DEVNULL, start_new_session=True)
+                                    stdin=subprocess.DEVNULL, start_new_session=True,
+                                    env={**os.environ, "TMPDIR": home})  # so nothing is left behind
             running.add(proc)
         killed = False
         try:
@@ -159,8 +166,28 @@ def play(game, args, jar, out):
     result = parse(log_path.read_text(errors="replace"), seats)
     if killed and result["status"] == "error":
         result["status"] = "timeout"
+    if args.claude:
+        try:
+            result["claude"] = json.loads(claude_stats(log_path).read_text())
+        except (OSError, ValueError):
+            result["claude"] = None
+        if not (result["claude"] or {}).get("questions"):
+            result.update(status="error", winner=None)  # Claude never played, so it is not a Claude game
     return {"game": game + 1, "seed": seed, "seats": [s + 1 for s in seats],
             "wall_s": round(time.monotonic() - started, 1), "log": log_path.name, **result}
+
+
+def recorder_is_built():
+    """False if a source is newer than its class: an old build could quietly let Forge play for Claude."""
+    for source in (ROOT / "recorder").rglob("*.java"):
+        built = RECORDER / source.relative_to(ROOT / "recorder").with_suffix(".class")
+        if not built.exists() or built.stat().st_mtime < source.stat().st_mtime:
+            return False
+    return True
+
+
+def claude_stats(log_path):
+    return log_path.with_name(log_path.stem + "-claude.json")
 
 
 def parse(text, seats):
@@ -208,11 +235,16 @@ def main():
     ap.add_argument("decks", nargs=4, metavar="LINK", help="Archidekt deck link or id")
     ap.add_argument("-n", "--games", type=int, default=10, help="games to play (default 10)")
     ap.add_argument("-j", "--jobs", type=int, default=10, help="games at the same time (default 10)")
-    ap.add_argument("-c", "--clock", type=int, default=600, help="seconds before a game is stopped (default 600)")
+    ap.add_argument("-c", "--clock", type=int, help="seconds before a game is stopped (default 600, with --claude 3600)")
     ap.add_argument("-s", "--seed", type=int, default=1, help="seed of the first game (default 1)")
     ap.add_argument("--memory", type=int, default=1200, help="Java heap per game in MB (default 1200)")
     ap.add_argument("--record", action="store_true", help="record the AI's plays, attacks, blocks and mulligans for replay.py")
+    ap.add_argument("--claude", metavar="MODEL", help="let this Claude model play all decks, such as haiku; uses your "
+                    "Claude Code login and its usage limits, and records the game")
+    ap.add_argument("--effort", default="low", choices=["low", "medium", "high"], help="how much Claude thinks (default low)")
     args = ap.parse_args()
+    args.clock = (3600 if args.claude else 600) if args.clock is None else args.clock
+    args.record = args.record or bool(args.claude)
     if min(args.games, args.jobs, args.clock, args.memory) < 1:
         ap.error("games, jobs, clock and memory must be positive")
     if args.seed < 0:
@@ -222,8 +254,11 @@ def main():
     if len(jars) != 1 or not JAVA.exists():
         sys.exit("Forge is not installed: run ./setup.sh first")
 
-    if args.record and not (RECORDER / "forge/ai/Recorder.class").exists():
-        sys.exit("The recorder is not built: run ./setup.sh first")
+    if args.record and not recorder_is_built():
+        sys.exit("The recorder is missing or out of date: run ./setup.sh first")
+
+    if args.claude and not shutil.which("claude"):
+        sys.exit("--claude needs Claude Code: the claude command was not found")
 
     ids = [deck_id(link) for link in args.decks]
     known = forge_names()
@@ -279,6 +314,10 @@ def main():
     for status in ("draw", "timeout", "error"):
         if count := sum(r["status"] == status for r in results):
             print(f"  {count:>3} {status}")
+    if used := [r["claude"] for r in results if r.get("claude")]:
+        total = {k: sum(u[k] for u in used) for k in ("questions", "fallbacks", "cost_usd")}
+        print(f"Claude ({args.claude}): {total['questions']} decisions, Forge had to step in for {total['fallbacks']}, "
+              f"worth ${total['cost_usd']:.2f} at API prices")
     print(f"Logs: {out.relative_to(ROOT)}/")
     if stopping_early := len(results) < args.games:
         print(f"Stopped after {len(results)} of {args.games} games")

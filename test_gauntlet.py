@@ -2,7 +2,9 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from claude_player import Players, letter, prompt, read_answer
 from gauntlet import convert, deck_id, parse
 from replay import build, load, shorten
 
@@ -17,6 +19,92 @@ FAKE = ALL_WON + "Game Result: Game 1 ended in 70067 ms. Ai(3)-X has won!\n"
 
 def card(name, category, quantity=1):
     return {"quantity": quantity, "categories": [category], "card": {"oracleCard": {"name": name}}}
+
+
+def question(options=3, against=None, low=0, high=1):
+    return {"options": [f"option {i}" for i in range(options)], "against": against, "min": low, "max": high,
+            "log": [], "cards": {"Bolt": "3 damage"}, "table": "Turn 1", "question": "Choose"}
+
+
+class ClaudeAnswers(unittest.TestCase):
+    def test_one_choice(self):
+        self.assertEqual(read_answer("PICK: 2\nWHY: It is  best.", question()), ("1", "It is best."))
+        self.assertEqual(read_answer("**PICK:** **2**\n**WHY:** Best", question()), ("1", "Best"))
+        self.assertEqual(read_answer("PICK: 0\nWHY: wait", question()), ("", "wait"))
+
+    def test_answers_that_do_not_fit(self):
+        for text, q in (("PICK: 4", question()), ("PICK: 1, 2", question()), ("PICK: 0", question(low=1)),
+                        ("I would pass", question()), ("PICK: none of these", question()), ("", question())):
+            self.assertIsNone(read_answer(text, q), text)
+
+    def test_several_choices(self):
+        self.assertEqual(read_answer("PICK: 3, 1\nWHY: x", question(high=2))[0], "2,0")
+        self.assertEqual(read_answer("PICK: 2, 2", question(high=2))[0], "1")
+
+    def test_pairs(self):
+        q = question(against=["Ann", "Bob"], high=3)
+        self.assertEqual(read_answer("PICK: 1>A, 3>B\nWHY: open", q), ("0>0,2>1", "open"))
+        self.assertEqual(read_answer("PICK: 0\nWHY: hold", q), ("", "hold"))
+        for bad in ("PICK: 1>C", "PICK: 4>A", "PICK: 1>A, 1>B", "PICK: 1"):
+            self.assertIsNone(read_answer(bad, q), bad)
+
+    def test_pairs_with_a_shared_letter(self):
+        q = question(options=5, against=["Ann", "Bob"], high=5)
+        self.assertEqual(read_answer("PICK: 1, 2, 3 > A, 5>B", q)[0], "0>0,1>0,2>0,4>1")
+        self.assertIsNone(read_answer("PICK: 1>A, 3", q))
+
+    def test_letters_go_past_z(self):
+        self.assertEqual([letter(i) for i in (0, 25, 26, 27, 52)], ["A", "Z", "AA", "AB", "BA"])
+
+    def test_a_card_is_explained_once_per_session(self):
+        known = set()
+        self.assertIn("3 damage", prompt(question(), known))
+        self.assertNotIn("3 damage", prompt(question(), known))
+
+
+class FakeSession:
+    """Answers from a list instead of asking Claude."""
+    replies, prompts, contexts = [], [], []
+
+    def __init__(self, *_):
+        self.known, self.context, self.cost = set(), 0, 0.0
+
+    def ask(self, text):
+        self.prompts.append(text)
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        self.context = self.contexts.pop(0) if self.contexts else 1000
+        return {"result": reply, "usage": {}, "modelUsage": {"claude-haiku-5-5": {}}}
+
+    def close(self):
+        pass
+
+
+class ClaudeSeats(unittest.TestCase):
+    def ask(self, replies, contexts=(), times=1):
+        FakeSession.replies, FakeSession.prompts, FakeSession.contexts = list(replies), [], list(contexts)
+        q = {**question(), "seat": 0, "name": "Ann", "turn": 3, "kind": "play", "deck": ["Bolt"]}
+        with tempfile.TemporaryDirectory() as d, mock.patch("claude_player.Session", FakeSession):
+            players = Players("haiku", "low", Path(d) / "game-001-claude.json")
+            lines = [players.answer(q) for _ in range(times)]
+            players.close()
+            return lines, json.loads((Path(d) / "game-001-claude.json").read_text())
+
+    def test_a_bad_answer_gets_a_reminder(self):
+        lines, stats = self.ask(["no idea", "PICK: 1\nWHY: ok"])
+        self.assertEqual((lines, stats["retries"], stats["fallbacks"]), (["ok\t0\tok"], 1, 0))
+        self.assertNotIn("Turn 1", FakeSession.prompts[1])
+
+    def test_a_fresh_session_gets_the_whole_question_again(self):
+        self.ask(["no idea", "PICK: 1"], contexts=[90_000, 1000])
+        self.assertIn("Turn 1", FakeSession.prompts[1])
+        self.ask([TimeoutError("slow"), "PICK: 1"])
+        self.assertIn("Turn 1", FakeSession.prompts[1])
+
+    def test_the_game_stops_when_claude_is_no_use(self):
+        lines, stats = self.ask(["no idea"] * 6, times=3)
+        self.assertEqual((lines, stats["fallbacks"]), (["fallback", "fallback", "stop"], 3))
 
 
 class Parse(unittest.TestCase):

@@ -1,7 +1,8 @@
 /*
  * Based on forge.ai.LobbyPlayerAi from Forge 2.0.16 (https://github.com/Card-Forge/forge),
  * Copyright (C) Forge Team, GNU GPL v3 or later. Changed for mtg-gauntlet: with
- * -Dgauntlet.record set, players get a controller that records their decisions.
+ * -Dgauntlet.record set, players get a controller that records their decisions, and
+ * with -Dgauntlet.claude too, one that lets Claude make them.
  * It is loaded ahead of Forge's own copy through the class path.
  */
 package forge.ai;
@@ -41,7 +42,7 @@ public class LobbyPlayerAi extends LobbyPlayer implements IGameEntitiesFactory {
 
     private PlayerControllerAi createControllerFor(Player ai) {
         PlayerControllerAi result = Recorder.wants(ai.getGame())
-                ? new RecordingController(ai.getGame(), ai, this)
+                ? Claude.plays() ? new ClaudeController(ai.getGame(), ai, this) : new RecordingController(ai.getGame(), ai, this)
                 : new PlayerControllerAi(ai.getGame(), ai, this);
         result.getAi().setUseSimulation(option);
         return result;
