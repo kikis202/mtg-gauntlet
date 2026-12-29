@@ -22,7 +22,7 @@ def card(name, category, quantity=1):
 
 
 def question(options=3, against=None, low=0, high=1):
-    return {"options": [f"option {i}" for i in range(options)], "against": against, "min": low, "max": high,
+    return {"options": [f"option {i}" for i in range(options)], "against": against, "min": low, "max": high, "kind": "play",
             "log": [], "cards": {"Bolt": "3 damage"}, "table": "Turn 1", "question": "Choose"}
 
 
@@ -40,6 +40,14 @@ class ClaudeAnswers(unittest.TestCase):
     def test_several_choices(self):
         self.assertEqual(read_answer("PICK: 3, 1\nWHY: x", question(high=2))[0], "2,0")
         self.assertEqual(read_answer("PICK: 2, 2", question(high=2))[0], "1")
+
+    def test_an_amount_is_the_number_itself(self):
+        q = {**question(options=0, high=5), "kind": "number"}
+        self.assertEqual(read_answer("PICK: 0\nWHY: too dear", q), ("0", "too dear"))
+        self.assertEqual(read_answer("PICK: 5", q)[0], "5")
+        for bad in ("PICK: 6", "PICK: 1, 2", "PICK: none"):
+            self.assertIsNone(read_answer(bad, q), bad)
+        self.assertIn("from 0 to 5", prompt(q, set()))
 
     def test_pairs(self):
         q = question(against=["Ann", "Bob"], high=3)
@@ -82,14 +90,18 @@ class FakeSession:
 
 
 class ClaudeSeats(unittest.TestCase):
-    def ask(self, replies, contexts=(), times=1):
+    def ask(self, replies, contexts=(), times=1, **changes):
         FakeSession.replies, FakeSession.prompts, FakeSession.contexts = list(replies), [], list(contexts)
-        q = {**question(), "seat": 0, "name": "Ann", "turn": 3, "kind": "play", "deck": ["Bolt"]}
+        q = {**question(), "seat": 0, "name": "Ann", "turn": 3, "kind": "play", "deck": ["Bolt"], **changes}
         with tempfile.TemporaryDirectory() as d, mock.patch("claude_player.Session", FakeSession):
             players = Players("haiku", "low", Path(d) / "game-001-claude.json")
             lines = [players.answer(q) for _ in range(times)]
             players.close()
             return lines, json.loads((Path(d) / "game-001-claude.json").read_text())
+
+    def test_an_amount_is_remembered(self):
+        lines, _ = self.ask(["PICK: 0\nWHY: no"], kind="number", options=[], max=3)
+        self.assertEqual(lines, ["ok\t0\tno"])
 
     def test_a_bad_answer_gets_a_reminder(self):
         lines, stats = self.ask(["no idea", "PICK: 1\nWHY: ok"])

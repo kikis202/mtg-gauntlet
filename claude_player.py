@@ -45,6 +45,7 @@ FORMS = {
     "one": "PICK one number, or 0 to pass.",
     "must": "PICK one number.",
     "many": "PICK between {min} and {max} numbers separated by commas{none}.",
+    "number": "PICK a number from {min} to {max}: the amount itself.",
     "pairs": "PICK pairs like 1>A, 3>B (number, then the letter it goes against), or 0 for none.",
 }
 
@@ -56,6 +57,8 @@ def letter(i):
 def form(q):
     if q["against"] is not None:
         return FORMS["pairs"]
+    if q["kind"] == "number":
+        return FORMS["number"].format(min=q["min"], max=q["max"])
     if q["max"] == 1:
         return FORMS["must" if q["min"] else "one"]
     return FORMS["many"].format(min=q["min"], max=q["max"], none="" if q["min"] else ", or 0 for none")
@@ -99,6 +102,8 @@ def read_answer(text, q):
     if not m:
         return None
     picks = list(dict.fromkeys(int(n) for n in re.findall(r"\d+", m[1])))
+    if q["kind"] == "number":  # the answer is an amount, not one of the options
+        return (str(picks[0]), why) if len(picks) == 1 and q["min"] <= picks[0] <= q["max"] else None
     if picks == [0]:
         picks = []
     if not q["min"] <= len(picks) <= q["max"] or any(not 1 <= n <= count for n in picks):
@@ -226,7 +231,7 @@ class Players:
         return "fallback"
 
     def remember(self, q, picks, why):
-        names = [q["options"][int(p.split(">")[0])] for p in picks.split(",") if p]
+        names = [picks] if q["kind"] == "number" else [q["options"][int(p.split(">")[0])] for p in picks.split(",") if p]
         self.history.setdefault(q["seat"], []).append(f"Turn {q['turn']}, {q['kind']}: {'; '.join(names) or 'nothing'}. {why}")
 
     def log(self, **row):

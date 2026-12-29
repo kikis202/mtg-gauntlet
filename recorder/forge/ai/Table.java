@@ -163,7 +163,8 @@ final class Table {
 
     static String play(SpellAbility sa) {
         Card c = sa.getHostCard();
-        String text = String.valueOf(sa.getDescription()).replace("CARDNAME", c.getName()).replace('\n', ' ');
+        String text = String.valueOf(sa.getDescription()).replace("CARDNAME", c.getName())
+                .replace("NICKNAME", c.getName().split(",")[0]).replace('\n', ' ');
         if (sa.isLandAbility()) {
             return "Play land: " + sa.getCardState().getName(); // the back of a two-faced land has its own name
         }
