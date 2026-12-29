@@ -15,10 +15,16 @@ import forge.game.GameEntity;
 import forge.game.GameObject;
 import forge.game.ability.AbilityUtils;
 import forge.game.ability.ApiType;
+import forge.game.ability.effects.CharmEffect;
 import forge.game.card.Card;
 import forge.game.combat.AttackRequirement;
 import forge.game.combat.Combat;
 import forge.game.combat.CombatUtil;
+import forge.game.cost.Cost;
+import forge.game.cost.CostPart;
+import forge.game.cost.CostPartMana;
+import forge.game.cost.CostRemoveAnyCounter;
+import forge.game.keyword.KeywordInterface;
 import forge.game.phase.PhaseHandler;
 import forge.game.phase.PhaseType;
 import forge.game.player.Player;
@@ -37,6 +43,7 @@ import forge.game.zone.ZoneType;
 public class ClaudeController extends RecordingController {
     private static final int MAX_REPEATS = 5;  // of one play per turn, so free abilities cannot loop
     private static final int MAX_PLAYS = 25;   // per turn
+    private static final int THINKING_SECONDS = 30; // for Forge's AI, which has 5 by default and passes when they run out
 
     private int turn = -1;
     private int plays;
@@ -44,11 +51,15 @@ public class ClaudeController extends RecordingController {
     private final Set<String> declined = new HashSet<>();
     private PhaseType finished; // the phase of this turn Claude chose to stop playing in
     private SpellAbility picked;
+    private String pickedLabel;
     private boolean casting;
+    private String failure = ""; // told to Claude with its next choice of play
+    private int mulligans;
     private Recorder.Decision pending; // written once the targets are known
 
     public ClaudeController(Game game, Player p, LobbyPlayerAi lobby) {
         super(game, p, lobby);
+        game.AI_TIMEOUT = THINKING_SECONDS;
     }
 
     // --- plays ---------------------------------------------------------------
@@ -62,6 +73,7 @@ public class ClaudeController extends RecordingController {
             repeats.clear();
             declined.clear();
             finished = null;
+            failure = "";
         }
         if (finished != ph.getPhase()) {
             finished = null; // a turn can have more main phases
@@ -91,7 +103,8 @@ public class ClaudeController extends RecordingController {
         String now = !ownMain ? "It is the end of the turn before yours: a last chance to use mana you kept."
                 : phase == PhaseType.MAIN1 ? "Your first main phase. Passing moves on to your combat; you get a second main phase after it."
                 : "Your second main phase. Passing ends your turn.";
-        Claude.Answer a = Claude.ask(player, "play", now + " Choose one play; you will be asked again after it.", labels, null, 0, 1);
+        Claude.Answer a = Claude.ask(player, "play", failure + now + " Choose one play; you will be asked again after it.", labels, null, 0, 1);
+        failure = "";
         if (a == null) {
             return super.chooseSpellAbilityToPlay();
         }
@@ -110,6 +123,7 @@ public class ClaudeController extends RecordingController {
                 chooseX(chosen, d);
             }
             picked = chosen;
+            pickedLabel = labels.get(a.picks.get(0)[0]);
             if (!chosen.isLandAbility()) {
                 pending = d;
                 return Lists.newArrayList(chosen);
@@ -204,7 +218,13 @@ public class ClaudeController extends RecordingController {
             } else if (!sa.canPlay()) {
                 return false;
             }
-            if (sa.getApi() != ApiType.Charm) { // a charm only has targets once its modes are chosen
+            if (sa.getApi() == ApiType.Charm) { // it only has targets once its modes are chosen
+                int modes = CharmEffect.makePossibleOptions(sa).size();
+                String least = sa.getParamOrDefault("MinCharmNum", sa.getParamOrDefault("CharmNum", "1"));
+                if (modes == 0 || !sa.hasParam("CanRepeatModes") && modes < AbilityUtils.calculateAmount(host, least, sa)) {
+                    return false;
+                }
+            } else {
                 for (SpellAbility a = sa; a != null; a = a.getSubAbility()) {
                     if (a.usesTargeting()) {
                         a.resetTargets();
@@ -214,7 +234,7 @@ public class ClaudeController extends RecordingController {
                     }
                 }
             }
-            return ComputerUtilCost.canPayCost(sa, player, false)
+            return ComputerUtilCost.canPayCost(sa, player, false) && forgeWillPay(sa)
                     && (!sa.costHasManaX() || ComputerUtilCost.setMaxXValue(sa, player, false) > 0);
         } catch (RuntimeException e) {
             System.err.println("Claude is not offered " + sa + ": " + e);
@@ -228,6 +248,20 @@ public class ClaudeController extends RecordingController {
             }
             sa.clearLastState();
         }
+    }
+
+    /** Forge's AI picks what to sacrifice, discard and so on. If it will not, the play would only be taken back. */
+    private boolean forgeWillPay(SpellAbility sa) {
+        for (CostPart part : sa.getPayCosts().getCostParts()) {
+            if (part instanceof CostRemoveAnyCounter && !sa.getHostCard().hasSVar("AIRemoveCounterCostPriority")) {
+                sa.getHostCard().setSVar("AIRemoveCounterCostPriority", "ANY"); // without this it keeps useful counters
+            }
+            if (!(part instanceof CostPartMana) && part.convertAmount() != null // an X is not known yet
+                    && part.accept(new AiCostDecision(player, sa, false)) == null) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private void chooseX(SpellAbility sa, Recorder.Decision d) {
@@ -262,6 +296,8 @@ public class ClaudeController extends RecordingController {
         try {
             if (!playWithRollback(sa, this::chooseTargets) && pending != null) {
                 pending.failed = true;
+                failure = "Your last play could not be completed and was taken back: " + pickedLabel
+                        + ". You cannot try it again this turn. ";
             }
         } finally {
             casting = false;
@@ -290,6 +326,26 @@ public class ClaudeController extends RecordingController {
             forgeHelps(pending);
         }
         return super.chooseModeForAbility(sa, possible, min, num, allowRepeat);
+    }
+
+    /** How often to pay a multikicker, replicate or squad cost. */
+    @Override
+    public int chooseNumberForKeywordCost(SpellAbility sa, Cost cost, KeywordInterface keyword, String prompt, int max) {
+        int most = super.chooseNumberForKeywordCost(sa, cost, keyword, prompt, max); // as often as it can be paid
+        if (!casting || most < 1) {
+            return most;
+        }
+        List<String> values = new ArrayList<>();
+        for (int n = 0; n <= most; n++) {
+            values.add(n + (n == 1 ? " time" : " times"));
+        }
+        Claude.Answer a = Claude.ask(player, "choose", "How many times do you pay the extra cost of " + cost.toSimpleString()
+                + " (" + keyword.getKeyword() + ") for " + sa.getHostCard().getName() + "?", values, null, 1, 1);
+        if (a == null) {
+            forgeHelps(pending);
+            return most;
+        }
+        return a.picks.get(0)[0];
     }
 
     // --- targets -------------------------------------------------------------
@@ -346,13 +402,14 @@ public class ClaudeController extends RecordingController {
                 }
             }
         }
+        Recorder.targets(pending, root); // Forge may clear them, or have put them on a copy, once the play is made
     }
 
     // --- combat --------------------------------------------------------------
 
     /** Which creatures could block there. Only the attacked player's own untapped creatures can. */
     private static String blockers(GameEntity defender, List<Card> attackers) {
-        Player p = defender instanceof Player ? (Player) defender : ((Card) defender).getController();
+        Player p = defender instanceof Player ? (Player) defender : protector((Card) defender);
         List<String> names = new ArrayList<>();
         for (Card b : p.getCardsIn(ZoneType.Battlefield)) {
             long stops = b.isCreature() ? attackers.stream().filter(a -> CombatUtil.canBlock(a, b)).count() : 0;
@@ -363,6 +420,11 @@ public class ClaudeController extends RecordingController {
             }
         }
         return names.isEmpty() ? "nothing there can block your attackers" : "can block: " + String.join("; ", names);
+    }
+
+    /** A battle is defended by its protector, not by the player who controls it. */
+    private static Player protector(Card c) {
+        return c.getProtectingPlayer() != null ? c.getProtectingPlayer() : c.getController();
     }
 
     @Override
@@ -463,13 +525,17 @@ public class ClaudeController extends RecordingController {
     @Override
     public boolean mulliganKeepHand(Player firstPlayer, int cardsToReturn) {
         long started = System.nanoTime();
-        Claude.Answer a = Claude.ask(player, "mulligan", "Keep this opening hand? It has " + player.getCardsIn(ZoneType.Hand).stream().filter(Card::isLand).count()
-                + " land(s). If you keep it you put " + cardsToReturn
-                + " card(s) from it on the bottom of your library.", List.of("Keep", "Mulligan"), null, 1, 1);
+        var hand = player.getCardsIn(ZoneType.Hand);
+        // Forge has already put the cards for earlier mulligans on the bottom. In multiplayer the first one is free.
+        Claude.Answer a = Claude.ask(player, "mulligan", "Keep this opening hand? It has " + hand.size() + " cards, "
+                + hand.stream().filter(Card::isLand).count() + " of them lands. If you keep it, you start with exactly these cards. "
+                + "If you mulligan, your next hand will have " + (player.getStartingHandSize() - mulligans) + " cards.",
+                List.of("Keep", "Mulligan"), null, 1, 1);
         if (a == null) {
             return super.mulliganKeepHand(firstPlayer, cardsToReturn);
         }
         boolean keep = a.picks.get(0)[0] == 0;
+        mulligans += keep ? 0 : 1;
         Recorder.Decision d = Recorder.begin("mulligan", player);
         Recorder.byClaude(d, a.why, started);
         Recorder.endMulligan(d, keep);

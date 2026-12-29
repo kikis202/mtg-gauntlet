@@ -60,6 +60,7 @@ final class Recorder {
         boolean fallback; // Claude should have decided, but Forge's AI had to
         boolean helped;   // the play is Claude's, but Forge's AI chose its targets, modes or X
         boolean failed;   // the play could not be completed and was taken back
+        String targets;   // of Claude's play, noted when it chose them
         final Map<String, String> considered = new LinkedHashMap<>();
     }
 
@@ -126,8 +127,19 @@ final class Recorder {
             return;
         }
         try {
-            String play = play(sa, false);
+            String play = play(sa, "[]");
             d.considered.put(play, "[" + play + "," + quote(opinion) + "]");
+        } catch (Exception e) {
+            fail(e);
+        }
+    }
+
+    static synchronized void targets(Decision d, SpellAbility root) {
+        if (broken || d == null) {
+            return;
+        }
+        try {
+            d.targets = targets(root);
         } catch (Exception e) {
             fail(e);
         }
@@ -156,7 +168,7 @@ final class Recorder {
             List<String> plays = new ArrayList<>();
             if (!passed) {
                 for (SpellAbility sa : chosen) {
-                    plays.add(play(sa, true));
+                    plays.add(play(sa, d.targets != null ? d.targets : targets(sa)));
                 }
             }
             return "\"considered\":" + array(d.considered.values()) + ",\"chosen\":" + array(plays)
@@ -367,19 +379,23 @@ final class Recorder {
     }
 
     /** [card, kind of play, description, targets] */
-    private static String play(SpellAbility sa, boolean withTargets) throws IOException {
+    private static String play(SpellAbility sa, String targets) throws IOException {
         String kind = sa.isLandAbility() ? "land" : sa.isSpell() ? "spell" : "ability";
+        String text = sa.getDescription();
+        return "[" + card(sa.getHostCard()) + "," + quote(kind) + ","
+                + quote(text != null && text.length() > 400 ? text.substring(0, 400) : text) + "," + targets + "]";
+    }
+
+    private static String targets(SpellAbility sa) throws IOException {
         List<String> targets = new ArrayList<>();
-        for (SpellAbility a = sa; withTargets && a != null; a = a.getSubAbility()) {
+        for (SpellAbility a = sa; a != null; a = a.getSubAbility()) {
             if (a.usesTargeting() && a.getTargets() != null) {
                 for (GameObject o : a.getTargets()) {
                     targets.add(o instanceof GameEntity ? entity((GameEntity) o) : quote(String.valueOf(o)));
                 }
             }
         }
-        String text = sa.getDescription();
-        return "[" + card(sa.getHostCard()) + "," + quote(kind) + ","
-                + quote(text != null && text.length() > 400 ? text.substring(0, 400) : text) + "," + array(targets) + "]";
+        return array(targets);
     }
 
     private static String entity(GameEntity e) throws IOException {

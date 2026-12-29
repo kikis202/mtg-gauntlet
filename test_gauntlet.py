@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest import mock
 
 from claude_player import Players, letter, prompt, read_answer
-from gauntlet import claude_decks, convert, deck_id, parse
+from gauntlet import claude_decks, claude_seats, convert, deck_id, parse, seating, winning_side
 from replay import build, load, shorten
 
 WIN = """Turn: Turn 31 (Ai(2)-B)
@@ -113,9 +113,21 @@ class AgainstForge(unittest.TestCase):
         for game in range(12):
             for d in claude_decks(game, True):
                 decks[d] += 1
-                seats[[(game + i) % 4 for i in range(4)].index(d)] += 1
+            for seat in claude_seats(game, True):
+                seats[seat] += 1
         self.assertEqual((decks, seats), ([6] * 4, [6] * 4))
-        self.assertEqual(claude_decks(5, False), (0, 1, 2, 3))
+        self.assertEqual((claude_decks(5, False), claude_seats(5, False)), ((0, 1, 2, 3), [0, 1, 2, 3]))
+
+    def test_seats_follow_the_rotation(self):
+        self.assertEqual((seating(1), claude_decks(1, True), claude_seats(1, True)), ([1, 2, 3, 0], (0, 2), [1, 3]))
+
+    def test_the_win_goes_to_whoever_played_the_deck(self):
+        # Seat 4 wins: deck 1 in the second game, which Claude plays, and deck 2 in the third, which it does not.
+        log = WIN.replace("Ai(1)", "Ai(0)").replace("Ai(2)", "Ai(4)")
+        for game, side in ((1, "Claude"), (2, "Forge")):
+            r = {**parse(log, seating(game)), "claude_decks": [d + 1 for d in claude_decks(game, True)]}
+            self.assertEqual((r["winner"], winning_side(r)), (seating(game)[3] + 1, side))
+        self.assertIsNone(winning_side({"winner": None, "claude_decks": [1, 2]}))
 
 
 class Parse(unittest.TestCase):

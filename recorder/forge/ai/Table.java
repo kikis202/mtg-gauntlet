@@ -15,7 +15,10 @@ import forge.game.GameLogEntryType;
 import forge.game.GameObject;
 import forge.game.card.Card;
 import forge.game.card.CounterType;
+import forge.game.cost.Cost;
 import forge.game.keyword.Keyword;
+import forge.game.keyword.KeywordInterface;
+import forge.game.mana.ManaCostBeingPaid;
 import forge.game.phase.PhaseHandler;
 import forge.game.player.Player;
 import forge.game.spellability.SpellAbility;
@@ -83,7 +86,16 @@ final class Table {
         if (!others.isEmpty()) {
             sb.append("  Battlefield: ").append(counted(others, "; ")).append('\n');
         }
-        list(sb, "Command zone", p.getCardsIn(ZoneType.Command).stream().filter(Card::isCommander).toList(), true);
+        List<String> commanders = new ArrayList<>();
+        for (Card c : p.getCardsIn(ZoneType.Command)) {
+            if (c.isCommander()) {
+                int tax = 2 * p.getCommanderCast(c);
+                commanders.add(name(c) + " " + c.getManaCost() + (tax > 0 ? " plus {" + tax + "} commander tax" : ""));
+            }
+        }
+        if (!commanders.isEmpty()) {
+            sb.append("  Command zone: ").append(String.join(", ", commanders)).append('\n');
+        }
         list(sb, "Graveyard", p.getCardsIn(ZoneType.Graveyard), false);
         list(sb, "Exile", p.getCardsIn(ZoneType.Exile), false);
     }
@@ -157,10 +169,41 @@ final class Table {
         }
         if (sa.isSpell()) {
             String from = c.isInZone(ZoneType.Hand) || c.getZone() == null ? "" : " from " + c.getZone().getZoneType().name().toLowerCase();
-            String cost = sa.getPayCosts() == null ? "" : " for " + sa.getPayCosts().toSimpleString();
-            return "Cast " + sa.getCardState().getName() + from + cost;
+            return "Cast " + sa.getCardState().getName() + from + cost(sa) + extraCost(c);
         }
         return "Use " + permanent(c) + ": " + (text.length() > 300 ? text.substring(0, 300) + "..." : text);
+    }
+
+    /** What a spell costs, and what it comes to now with commander tax, discounts and the like. */
+    private static String cost(SpellAbility sa) {
+        if (sa.getPayCosts() == null) {
+            return "";
+        }
+        String cost = (sa.isKicked() ? " kicked" : "") + " for " + sa.getPayCosts().toSimpleString();
+        if (!sa.getPayCosts().hasManaCost() || sa.costHasManaX()) {
+            int tax = !sa.getHostCard().isInZone(ZoneType.Command) ? 0 : 2 * sa.getActivatingPlayer().getCommanderCast(sa.getHostCard());
+            return tax > 0 ? cost + " plus {" + tax + "} commander tax" : cost;
+        }
+        try {
+            String printed = new ManaCostBeingPaid(sa.getPayCosts().getTotalMana()).toString();
+            String now = ComputerUtilMana.calculateManaCost(sa.getPayCosts(), sa, sa.getActivatingPlayer(), true, 0, false).toString();
+            return now.equals(printed) ? cost : cost + " (the mana cost is " + (now.isEmpty() ? "{0}" : now) + " now)";
+        } catch (RuntimeException e) { // a label is not worth losing the game over
+            System.err.println("No current cost for " + sa + ": " + e);
+            return cost;
+        }
+    }
+
+    /** Costs that can be paid several times. Claude is asked how often once it has picked the spell. */
+    private static String extraCost(Card c) {
+        for (KeywordInterface k : c.getKeywords()) {
+            String[] parts = k.getOriginal().split(":");
+            if (parts.length > 1 && List.of("Multikicker", "Replicate", "Squad").contains(parts[0])) {
+                return ", plus " + new Cost(parts[1], false).toSimpleString() + " for each time you want to pay its "
+                        + parts[0].toLowerCase() + "";
+            }
+        }
+        return "";
     }
 
     static String targets(SpellAbility sa) {

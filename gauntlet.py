@@ -127,10 +127,26 @@ def claude_decks(game, against_forge):
     return pairs[game % len(pairs)] if against_forge else (0, 1, 2, 3)
 
 
+def seating(game):
+    """The deck (from 0) in each seat. It rotates so no deck always sits in the same place."""
+    return [(game + i) % 4 for i in range(4)]
+
+
+def claude_seats(game, against_forge):
+    """The seats (from 0) Claude plays in this game, as Forge numbers its players."""
+    return [i for i, deck in enumerate(seating(game)) if deck in claude_decks(game, against_forge)]
+
+
+def winning_side(result):
+    """Who played the winning deck, or None without a winner."""
+    if not result["winner"]:
+        return None
+    return "Claude" if result["winner"] in result["claude_decks"] else "Forge"
+
+
 def play(game, args, jar, out):
     """Run one game in its own Forge process and return its result, or None if stopped."""
-    # Rotate seats so no deck always sits in the same place.
-    seats = [(game + i) % 4 for i in range(4)]
+    seats = seating(game)
     seed = args.seed + game
     log_path = out / f"game-{game + 1:03}.log"
     started = time.monotonic()
@@ -147,8 +163,7 @@ def play(game, args, jar, out):
             # Java starts this in its own process group, so stop_all() and the time limit end it too.
             cmd += ["-Dgauntlet.claude=" + "\n".join([sys.executable, str(ROOT / "claude_player.py"), args.claude,
                                                      args.effort, str(claude_stats(log_path))])]
-            claude = claude_decks(game, args.against_forge)
-            cmd += ["-Dgauntlet.claude.seats=" + ",".join(str(i) for i, s in enumerate(seats) if s in claude)]
+            cmd += ["-Dgauntlet.claude.seats=" + ",".join(map(str, claude_seats(game, args.against_forge)))]
         cmd += ["-cp", f"{RECORDER}:{jar}" if args.record else str(jar), "forge.view.Main",
                 "sim", "-f", "commander", "-D", str(out / "decks"),
                 "-d", *[f"deck{s + 1}.dck" for s in seats],
@@ -175,7 +190,7 @@ def play(game, args, jar, out):
     if killed and result["status"] == "error":
         result["status"] = "timeout"
     if args.claude:
-        result["claude_decks"] = [d + 1 for d in claude]
+        result["claude_decks"] = [d + 1 for d in claude_decks(game, args.against_forge)]
         try:
             result["claude"] = json.loads(claude_stats(log_path).read_text())
         except (OSError, ValueError):
@@ -309,7 +324,7 @@ def main():
             results.append(r)
             who = decks[r["winner"] - 1]["name"] if r["winner"] else f"no winner ({r['status']})"
             if args.against_forge and r["winner"]:
-                who += " played by " + ("Claude" if r["winner"] in r["claude_decks"] else "Forge")
+                who += f" played by {winning_side(r)}"
             print(f"  game {r['game']:>3}: {who}, turn {r['turns']}, {r['wall_s']:.0f}s", flush=True)
     except KeyboardInterrupt:
         print("\nStopping; unfinished games are not counted", flush=True)
@@ -327,8 +342,8 @@ def main():
     for i, d in enumerate(decks, 1):
         print(f"  {sum(r['winner'] == i for r in results):>3} wins  {d['name']}")
     if args.against_forge:
-        won = [r["winner"] in r["claude_decks"] for r in results if r["winner"]]
-        print(f"  Claude won {sum(won)}, Forge's AI won {len(won) - sum(won)}")
+        won = [winning_side(r) for r in results]
+        print(f"  Claude won {won.count('Claude')}, Forge's AI won {won.count('Forge')}")
     for status in ("draw", "timeout", "error"):
         if count := sum(r["status"] == status for r in results):
             print(f"  {count:>3} {status}")

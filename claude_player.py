@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plays all four seats of one Forge game with Claude. gauntlet.py --claude starts it; see Claude.java.
+"""Plays Claude's seats in one Forge game. gauntlet.py --claude starts it; see Claude.java.
 
     claude_player.py MODEL EFFORT OUT.json
 
@@ -33,9 +33,9 @@ Opening hands: keep three or four lands with something to do early. Mulligan one
 and six or seven lands. Two lands need cheap mana sources beside them. Your first mulligan is free: you still keep \
 seven cards. Do not look for reasons to keep a weak seven.
 
-Play to win: develop your mana and board, play a land every turn, cast your commander as soon as you can pay for it unless another play is clearly better, use your mana well, and \
-attack when it is good for you. A creature that attacks cannot block for the next three players, so weigh that \
-too. Think about what your own removal and board wipes do to your own side.
+Play to win: develop your mana and board, play a land every turn, cast your commander as soon as \
+you can pay for it unless another play is clearly better, use your mana well, and attack when \
+it is good for you. A creature that attacks cannot block for the next three players, so weigh that too. Think about what your own removal and board wipes do to your own side.
 
 Always answer in exactly this form, nothing before or after it:
 PICK: <answer>
