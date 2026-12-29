@@ -44,6 +44,9 @@ not think of, except at the end of the turn before its own. Triggers, payments a
 If Claude gives no usable answer, Forge's AI makes that decision and the recording marks it. After three in a
 row the game is stopped and counts as an error.
 
+Add `--against-forge` to compare the two: Claude plays two of the decks and Forge's AI the other two, with a
+different pair each game. Play a multiple of 12 games, so both get every deck and seat equally often.
+
 `--effort medium` or `high` makes Claude think longer. The game is always recorded, and `game-NNN-claude.jsonl`
 holds every question and answer.
 

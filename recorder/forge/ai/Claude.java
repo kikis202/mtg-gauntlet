@@ -35,8 +35,10 @@ final class Claude {
 
     private Claude() { }
 
-    static boolean plays() {
-        return COMMAND != null;
+    /** Whether Claude plays this seat: all of them, or those in gauntlet.claude.seats, counted from 0. */
+    static boolean plays(Player p) {
+        String seats = System.getProperty("gauntlet.claude.seats");
+        return COMMAND != null && (seats == null || List.of(seats.split(",")).contains(String.valueOf(p.getId())));
     }
 
     /** Null means Claude gave no usable answer, so Forge's AI has to decide. */

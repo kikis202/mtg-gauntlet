@@ -350,6 +350,21 @@ public class ClaudeController extends RecordingController {
 
     // --- combat --------------------------------------------------------------
 
+    /** Which creatures could block there. Only the attacked player's own untapped creatures can. */
+    private static String blockers(GameEntity defender, List<Card> attackers) {
+        Player p = defender instanceof Player ? (Player) defender : ((Card) defender).getController();
+        List<String> names = new ArrayList<>();
+        for (Card b : p.getCardsIn(ZoneType.Battlefield)) {
+            long stops = b.isCreature() ? attackers.stream().filter(a -> CombatUtil.canBlock(a, b)).count() : 0;
+            if (stops > 0) {
+                List<String> not = new ArrayList<>();
+                attackers.stream().filter(a -> stops < attackers.size() && !CombatUtil.canBlock(a, b)).forEach(a -> not.add(Table.name(a)));
+                names.add(Table.permanent(b) + (not.isEmpty() ? "" : " [cannot block " + String.join(", ", not) + "]"));
+            }
+        }
+        return names.isEmpty() ? "nothing there can block your attackers" : "can block: " + String.join("; ", names);
+    }
+
     @Override
     public void declareAttackers(Player attacker, Combat combat) {
         long started = System.nanoTime();
@@ -357,7 +372,6 @@ public class ClaudeController extends RecordingController {
         List<String> labels = new ArrayList<>();
         List<GameEntity> defenders = new ArrayList<>(combat.getDefenders());
         List<String> against = new ArrayList<>();
-        defenders.forEach(e -> against.add(Table.entity(e, player)));
         for (Card c : attacker.getCardsIn(ZoneType.Battlefield)) {
             if (c.isCreature() && defenders.stream().anyMatch(e -> CombatUtil.canAttack(c, e))) {
                 AttackRequirement must = combat.getAttackConstraints().getRequirements().get(c);
@@ -365,12 +379,14 @@ public class ClaudeController extends RecordingController {
                 labels.add(Table.permanent(c) + (must != null && must.hasRequirement() ? " - must attack if able" : ""));
             }
         }
+        defenders.forEach(e -> against.add(Table.entity(e, player) + " - " + blockers(e, able)));
         if (able.isEmpty()) {
             super.declareAttackers(attacker, combat);
             return;
         }
         String question = "Declare your attackers. Each attacker may go to a different defender. "
-                + "Creatures that attack tap (unless they have vigilance) and cannot block until your next turn.";
+                + "Creatures that attack tap (unless they have vigilance) and cannot block until your next turn. "
+                + "Only the player you attack can block, with the creatures listed for them; other players' creatures play no part.";
         for (int attempt = 0; attempt < 2; attempt++) {
             Claude.Answer a = Claude.ask(player, "attack", question, labels, against, 0, able.size());
             if (a == null) {
@@ -447,7 +463,8 @@ public class ClaudeController extends RecordingController {
     @Override
     public boolean mulliganKeepHand(Player firstPlayer, int cardsToReturn) {
         long started = System.nanoTime();
-        Claude.Answer a = Claude.ask(player, "mulligan", "Keep this opening hand? If you keep it you put " + cardsToReturn
+        Claude.Answer a = Claude.ask(player, "mulligan", "Keep this opening hand? It has " + player.getCardsIn(ZoneType.Hand).stream().filter(Card::isLand).count()
+                + " land(s). If you keep it you put " + cardsToReturn
                 + " card(s) from it on the bottom of your library.", List.of("Keep", "Mulligan"), null, 1, 1);
         if (a == null) {
             return super.mulliganKeepHand(firstPlayer, cardsToReturn);

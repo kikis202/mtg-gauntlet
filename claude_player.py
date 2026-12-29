@@ -29,7 +29,11 @@ The game runs in a rules engine. You get the table as you can see it, then a que
 Every option is legal, and anything not listed cannot be done now. Read the cards, many are new to you. \
 The engine pays costs for you.
 
-Play to win: develop your mana and board, play a land every turn, cast your commander, use your mana well, and \
+Opening hands: keep three or four lands with something to do early. Mulligan one land or none, even with Sol Ring, \
+and six or seven lands. Two lands need cheap mana sources beside them. Your first mulligan is free: you still keep \
+seven cards. Do not look for reasons to keep a weak seven.
+
+Play to win: develop your mana and board, play a land every turn, cast your commander as soon as you can pay for it unless another play is clearly better, use your mana well, and \
 attack when it is good for you. A creature that attacks cannot block for the next three players, so weigh that \
 too. Think about what your own removal and board wipes do to your own side.
 

@@ -121,6 +121,12 @@ def stop_all():
                 os.killpg(proc.pid, signal.SIGKILL)
 
 
+def claude_decks(game, against_forge):
+    """The decks (from 0) Claude plays in this game. Against Forge it gets another pair each time."""
+    pairs = [(0, 1), (0, 2), (0, 3), (1, 2), (2, 3), (1, 3)]  # this order also evens out the seats in 12 games
+    return pairs[game % len(pairs)] if against_forge else (0, 1, 2, 3)
+
+
 def play(game, args, jar, out):
     """Run one game in its own Forge process and return its result, or None if stopped."""
     # Rotate seats so no deck always sits in the same place.
@@ -141,6 +147,8 @@ def play(game, args, jar, out):
             # Java starts this in its own process group, so stop_all() and the time limit end it too.
             cmd += ["-Dgauntlet.claude=" + "\n".join([sys.executable, str(ROOT / "claude_player.py"), args.claude,
                                                      args.effort, str(claude_stats(log_path))])]
+            claude = claude_decks(game, args.against_forge)
+            cmd += ["-Dgauntlet.claude.seats=" + ",".join(str(i) for i, s in enumerate(seats) if s in claude)]
         cmd += ["-cp", f"{RECORDER}:{jar}" if args.record else str(jar), "forge.view.Main",
                 "sim", "-f", "commander", "-D", str(out / "decks"),
                 "-d", *[f"deck{s + 1}.dck" for s in seats],
@@ -167,6 +175,7 @@ def play(game, args, jar, out):
     if killed and result["status"] == "error":
         result["status"] = "timeout"
     if args.claude:
+        result["claude_decks"] = [d + 1 for d in claude]
         try:
             result["claude"] = json.loads(claude_stats(log_path).read_text())
         except (OSError, ValueError):
@@ -242,7 +251,11 @@ def main():
     ap.add_argument("--claude", metavar="MODEL", help="let this Claude model play all decks, such as haiku; uses your "
                     "Claude Code login and its usage limits, and records the game")
     ap.add_argument("--effort", default="low", choices=["low", "medium", "high"], help="how much Claude thinks (default low)")
+    ap.add_argument("--against-forge", action="store_true", help="with --claude: Claude plays two of the decks and "
+                    "Forge's AI the other two, a different pair each game (fair after 12 games, or 24, 36...)")
     args = ap.parse_args()
+    if args.against_forge and not args.claude:
+        ap.error("--against-forge needs --claude")
     args.clock = (3600 if args.claude else 600) if args.clock is None else args.clock
     args.record = args.record or bool(args.claude)
     if min(args.games, args.jobs, args.clock, args.memory) < 1:
@@ -295,6 +308,8 @@ def main():
             r = f.result()
             results.append(r)
             who = decks[r["winner"] - 1]["name"] if r["winner"] else f"no winner ({r['status']})"
+            if args.against_forge and r["winner"]:
+                who += " played by " + ("Claude" if r["winner"] in r["claude_decks"] else "Forge")
             print(f"  game {r['game']:>3}: {who}, turn {r['turns']}, {r['wall_s']:.0f}s", flush=True)
     except KeyboardInterrupt:
         print("\nStopping; unfinished games are not counted", flush=True)
@@ -311,6 +326,9 @@ def main():
     print(f"\nFinished in {wall:.0f}s")
     for i, d in enumerate(decks, 1):
         print(f"  {sum(r['winner'] == i for r in results):>3} wins  {d['name']}")
+    if args.against_forge:
+        won = [r["winner"] in r["claude_decks"] for r in results if r["winner"]]
+        print(f"  Claude won {sum(won)}, Forge's AI won {len(won) - sum(won)}")
     for status in ("draw", "timeout", "error"):
         if count := sum(r["status"] == status for r in results):
             print(f"  {count:>3} {status}")

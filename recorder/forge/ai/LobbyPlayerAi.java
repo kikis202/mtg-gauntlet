@@ -42,7 +42,7 @@ public class LobbyPlayerAi extends LobbyPlayer implements IGameEntitiesFactory {
 
     private PlayerControllerAi createControllerFor(Player ai) {
         PlayerControllerAi result = Recorder.wants(ai.getGame())
-                ? Claude.plays() ? new ClaudeController(ai.getGame(), ai, this) : new RecordingController(ai.getGame(), ai, this)
+                ? Claude.plays(ai) ? new ClaudeController(ai.getGame(), ai, this) : new RecordingController(ai.getGame(), ai, this)
                 : new PlayerControllerAi(ai.getGame(), ai, this);
         result.getAi().setUseSimulation(option);
         return result;

@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest import mock
 
 from claude_player import Players, letter, prompt, read_answer
-from gauntlet import convert, deck_id, parse
+from gauntlet import claude_decks, convert, deck_id, parse
 from replay import build, load, shorten
 
 WIN = """Turn: Turn 31 (Ai(2)-B)
@@ -105,6 +105,17 @@ class ClaudeSeats(unittest.TestCase):
     def test_the_game_stops_when_claude_is_no_use(self):
         lines, stats = self.ask(["no idea"] * 6, times=3)
         self.assertEqual((lines, stats["fallbacks"]), (["fallback", "fallback", "stop"], 3))
+
+
+class AgainstForge(unittest.TestCase):
+    def test_twelve_games_are_fair(self):
+        decks, seats = [0] * 4, [0] * 4
+        for game in range(12):
+            for d in claude_decks(game, True):
+                decks[d] += 1
+                seats[[(game + i) % 4 for i in range(4)].index(d)] += 1
+        self.assertEqual((decks, seats), ([6] * 4, [6] * 4))
+        self.assertEqual(claude_decks(5, False), (0, 1, 2, 3))
 
 
 class Parse(unittest.TestCase):
