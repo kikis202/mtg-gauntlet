@@ -1,0 +1,6 @@
+/forge/
+/java/
+/build/
+/*.tmp/
+/results/
+__pycache__/
