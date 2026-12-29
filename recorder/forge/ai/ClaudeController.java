@@ -23,12 +23,14 @@ import forge.game.combat.CombatUtil;
 import forge.game.cost.Cost;
 import forge.game.cost.CostPart;
 import forge.game.cost.CostPartMana;
+import forge.game.cost.CostPayLife;
 import forge.game.cost.CostRemoveAnyCounter;
 import forge.game.keyword.KeywordInterface;
 import forge.game.phase.PhaseHandler;
 import forge.game.phase.PhaseType;
 import forge.game.player.Player;
 import forge.game.spellability.AbilitySub;
+import forge.game.spellability.OptionalCostValue;
 import forge.game.spellability.Spell;
 import forge.game.spellability.SpellAbility;
 import forge.game.zone.ZoneType;
@@ -55,6 +57,10 @@ public class ClaudeController extends RecordingController {
     private boolean casting;
     private String failure = ""; // told to Claude with its next choice of play
     private int mulligans;
+    private boolean plain;       // list spells without kicker and the like
+    private boolean hadOptional; // Forge's AI wanted to pay such a cost for one of the listed spells
+    private Cost extra;          // multikicker, replicate and squad chosen so far for the spell being cast
+    private final Set<String> refused = new HashSet<>(); // cards already reported by forgeWillPay
     private Recorder.Decision pending; // written once the targets are known
 
     public ClaudeController(Game game, Player p, LobbyPlayerAi lobby) {
@@ -119,7 +125,7 @@ public class ClaudeController extends RecordingController {
         } else {
             plays++;
             repeats.merge(labels.get(a.picks.get(0)[0]), 1, Integer::sum);
-            if (chosen.costHasManaX()) {
+            if (freeX(chosen)) {
                 chooseX(chosen, d);
             }
             picked = chosen;
@@ -146,7 +152,8 @@ public class ClaudeController extends RecordingController {
         List<SpellAbility> proposal = getAi().chooseSpellAbilityToPlay();
         if (proposal != null && !proposal.isEmpty()) {
             long started = System.nanoTime();
-            String label = Table.play(proposal.get(0)) + Table.targets(proposal.get(0));
+            Integer x = freeX(proposal.get(0)) ? proposal.get(0).getXManaCostPaid() : null;
+            String label = Table.play(proposal.get(0)) + (x == null ? "" : " with X = " + x) + Table.targets(proposal.get(0));
             String key = label + getGame().getPhaseHandler().getPhase() + getGame().getStack().size();
             if (declined.contains(key)) {
                 Recorder.discard(d);
@@ -184,12 +191,22 @@ public class ClaudeController extends RecordingController {
                 }
             }
         }
-        for (SpellAbility sa : ComputerUtilAbility.getOriginalAndAltCostAbilities(all, player)) {
+        hadOptional = false;
+        List<SpellAbility> plays = new ArrayList<>(ComputerUtilAbility.getOriginalAndAltCostAbilities(all, player));
+        if (hadOptional) { // Forge lists a spell either with its kicker or without, but Claude can choose
+            plain = true;
+            try {
+                plays.addAll(ComputerUtilAbility.getOriginalAndAltCostAbilities(all, player));
+            } finally {
+                plain = false;
+            }
+        }
+        for (SpellAbility sa : plays) {
             sa.setActivatingPlayer(player);
             if (sa.isManaAbility() || !possible(sa)) {
                 continue;
             }
-            String label = Table.play(sa);
+            String label = Table.play(sa) + (freeX(sa) ? " (X can be up to " + maxX(sa) + ")" : "");
             if (!labels.contains(label) && repeats.getOrDefault(label, 0) < MAX_REPEATS) {
                 options.add(sa);
                 labels.add(label);
@@ -197,9 +214,19 @@ public class ClaudeController extends RecordingController {
         }
     }
 
+    @Override
+    public List<OptionalCostValue> chooseOptionalCosts(SpellAbility chosen, List<OptionalCostValue> costs) {
+        List<OptionalCostValue> wanted = plain ? new ArrayList<>() : super.chooseOptionalCosts(chosen, costs);
+        hadOptional |= !wanted.isEmpty();
+        return wanted;
+    }
+
     private boolean possible(SpellAbility sa) {
         Card host = sa.getHostCard();
         try {
+            if (freeX(sa)) {
+                sa.setXManaCostPaid(null); // an X from an earlier look could be more than there is mana for now
+            }
             if (sa.isLandAbility()) {
                 return sa.canPlay();
             }
@@ -235,7 +262,7 @@ public class ClaudeController extends RecordingController {
                 }
             }
             return ComputerUtilCost.canPayCost(sa, player, false) && forgeWillPay(sa)
-                    && (!sa.costHasManaX() || ComputerUtilCost.setMaxXValue(sa, player, false) > 0);
+                    && (!freeX(sa) || maxX(sa) >= minX(sa));
         } catch (RuntimeException e) {
             System.err.println("Claude is not offered " + sa + ": " + e);
             return false;
@@ -258,26 +285,59 @@ public class ClaudeController extends RecordingController {
             }
             if (!(part instanceof CostPartMana) && part.convertAmount() != null // an X is not known yet
                     && part.accept(new AiCostDecision(player, sa, false)) == null) {
+                if (refused.add(sa.getHostCard().getName())) {
+                    System.err.println("Claude is not offered " + sa.getHostCard() + ": Forge will not pay " + part);
+                }
                 return false;
             }
         }
         return true;
     }
 
+    /** Whether X is Claude's to choose, in mana or in something else such as life. */
+    private static boolean freeX(SpellAbility sa) {
+        return sa.getPayCosts() != null && sa.getPayCosts().hasXInAnyCostPart() && "Count$xPaid".equals(sa.getSVar("X"));
+    }
+
+    private static boolean paysLifeForX(SpellAbility sa) {
+        return sa.getPayCosts().getCostParts().stream().anyMatch(p -> p instanceof CostPayLife && "X".equals(p.getAmount()));
+    }
+
+    private static int minX(SpellAbility sa) {
+        return sa.costHasManaX() ? Math.max(0, sa.getPayCosts().getCostMana().getXMin()) : 0;
+    }
+
+    /** The most X can be now. Forge notes it on the spell, where it would count as chosen, so that is undone. */
+    private int maxX(SpellAbility sa) {
+        sa.setXManaCostPaid(null);
+        int max = Math.min(60, ComputerUtilCost.setMaxXValue(sa, player, false));
+        sa.setXManaCostPaid(null);
+        return paysLifeForX(sa) ? Math.max(0, Math.min(max, Math.min(20, player.getLife() - 1))) : max;
+    }
+
     private void chooseX(SpellAbility sa, Recorder.Decision d) {
-        int max = ComputerUtilCost.setMaxXValue(sa, player, false);
-        if (max < 1) {
-            return;
+        int min = minX(sa);
+        int max = maxX(sa);
+        int x = min;
+        if (max > min) {
+            Integer answer = askNumber("Choose X. You picked: " + Table.play(sa) + ".", "X = ", "", min, max);
+            if (answer == null) {
+                forgeHelps(d);
+            }
+            x = answer != null ? answer : paysLifeForX(sa) ? min : max;
         }
+        sa.setXManaCostPaid(x);
+    }
+
+    /** Asks for a number. Each option's number is its value, and 0 needs no option, so an answer cannot be off by one. */
+    private Integer askNumber(String question, String before, String after, int min, int max) {
         List<String> values = new ArrayList<>();
-        for (int x = 0; x <= Math.min(max, 60); x++) {
-            values.add("X = " + x);
+        for (int n = 1; n <= max; n++) {
+            values.add(before + n + after);
         }
-        Claude.Answer a = Claude.ask(player, "choose", "Choose X for " + Table.play(sa) + ".", values, null, 1, 1);
-        if (a == null) {
-            forgeHelps(d);
-        }
-        sa.setXManaCostPaid(a == null ? max : a.picks.get(0)[0]);
+        String zero = min == 0 ? " Pick 0 for " + (before.isEmpty() ? "none" : before + "0") + "." : min > 1 ? " It must be at least " + min + "." : "";
+        Claude.Answer a = Claude.ask(player, "choose", question + zero, values, null, min == 0 ? 0 : 1, 1);
+        return a == null ? null : Math.max(min, a.picks.isEmpty() ? 0 : a.picks.get(0)[0] + 1);
     }
 
     private static void forgeHelps(Recorder.Decision d) {
@@ -293,6 +353,7 @@ public class ClaudeController extends RecordingController {
             return super.playChosenSpellAbility(sa);
         }
         casting = true;
+        extra = null;
         try {
             if (!playWithRollback(sa, this::chooseTargets) && pending != null) {
                 pending.failed = true;
@@ -331,21 +392,25 @@ public class ClaudeController extends RecordingController {
     /** How often to pay a multikicker, replicate or squad cost. */
     @Override
     public int chooseNumberForKeywordCost(SpellAbility sa, Cost cost, KeywordInterface keyword, String prompt, int max) {
-        int most = super.chooseNumberForKeywordCost(sa, cost, keyword, prompt, max); // as often as it can be paid
-        if (!casting || most < 1) {
+        if (!casting) {
+            return super.chooseNumberForKeywordCost(sa, cost, keyword, prompt, max);
+        }
+        // Forge asks about each such cost as if it were the only one.
+        SpellAbility soFar = extra == null ? sa : sa.copyWithDefinedCost(sa.getPayCosts().copy().add(extra));
+        int most = super.chooseNumberForKeywordCost(soFar, cost, keyword, prompt, max); // as often as it can be paid
+        if (most < 1) {
             return most;
         }
-        List<String> values = new ArrayList<>();
-        for (int n = 0; n <= most; n++) {
-            values.add(n + (n == 1 ? " time" : " times"));
-        }
-        Claude.Answer a = Claude.ask(player, "choose", "How many times do you pay the extra cost of " + cost.toSimpleString()
-                + " (" + keyword.getKeyword() + ") for " + sa.getHostCard().getName() + "?", values, null, 1, 1);
-        if (a == null) {
+        Integer times = askNumber("How many times do you pay the extra cost of " + cost.toSimpleString()
+                + " (" + keyword.getKeyword() + ") for " + sa.getHostCard().getName() + "?", "", " time(s)", 0, most);
+        if (times == null) {
             forgeHelps(pending);
-            return most;
+            times = most;
         }
-        return a.picks.get(0)[0];
+        for (int i = 0; i < times; i++) {
+            extra = extra == null ? cost.copy() : extra.add(cost);
+        }
+        return times;
     }
 
     // --- targets -------------------------------------------------------------
@@ -532,7 +597,9 @@ public class ClaudeController extends RecordingController {
                 + "If you mulligan, your next hand will have " + (player.getStartingHandSize() - mulligans) + " cards.",
                 List.of("Keep", "Mulligan"), null, 1, 1);
         if (a == null) {
-            return super.mulliganKeepHand(firstPlayer, cardsToReturn);
+            boolean kept = super.mulliganKeepHand(firstPlayer, cardsToReturn);
+            mulligans += kept ? 0 : 1;
+            return kept;
         }
         boolean keep = a.picks.get(0)[0] == 0;
         mulligans += keep ? 0 : 1;
