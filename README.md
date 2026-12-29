@@ -31,6 +31,22 @@ Example, the four Star Trek precons:
     ./gauntlet.py https://archidekt.com/decks/27859380 https://archidekt.com/decks/27883780 \
                   https://archidekt.com/decks/28009052 https://archidekt.com/decks/27814567
 
+### Let Claude play
+
+    ./gauntlet.py LINK LINK LINK LINK --claude haiku -n 4 -j 4
+
+Every seat gets its own headless Claude Code session, which sees only what that player could see. It uses
+your Claude Code login, so it counts toward your plan's limits. A game takes roughly 10 to 17 minutes with four running at once.
+
+Claude picks main-phase plays with their targets, modes and X, attacks, blocks and mulligans. At other times
+Forge's AI proposes a play and Claude agrees or declines, so Claude never responds with something Forge did
+not think of, except at the end of the turn before its own. Triggers, payments and smaller choices are Forge's.
+If Claude gives no usable answer, Forge's AI makes that decision and the recording marks it. After three in a
+row the game is stopped and counts as an error.
+
+`--effort medium` or `high` makes Claude think longer. The game is always recorded, and `game-NNN-claude.jsonl`
+holds every question and answer.
+
 ## Results
 
 Each run gets a folder in `results/`: `summary.json`, one full log per game, and the decks as Forge
