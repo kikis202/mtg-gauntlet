@@ -2,15 +2,22 @@ import contextlib
 import http.client
 import io
 import json
+import queue
 import tempfile
+import threading
+import time
 import unittest
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
-from model_player import PROVIDERS, CodexSession, GeminiSession, Players, Reply, Session, letter, problem, prompt, read_answer
-from gauntlet import (convert, deck_id, deck_players, options, parse, pool_report, pool_seatings, read_opponents, rounds, schedule,
-                      seat_players, seating, winning_player)
+from model_player import PROVIDERS, ClaudeSession, CodexSession, GeminiSession, Players, Reply, Session, letter, problem, prompt, read_answer
+import deck_notes
+import gauntlet
+import model_player
+from gauntlet import (convert, deck_id, deck_players, decks_to_review, note_files, options, parse, pool_report, pool_seatings, read_opponents, rounds, schedule,
+                      seat_players, seating, winning_player, write_notes)
 from replay import build, load, number_rounds, shorten
 
 WIN = """Turn: Turn 31 (Ai(2)-B)
@@ -135,6 +142,231 @@ class ModelSeats(unittest.TestCase):
         self.assertEqual(stats["codex:luna"]["output_tokens"], 10)
 
 
+class Notes(unittest.TestCase):
+    NOTE = ("THEMES: Moles\nGAMEPLAN: Dig, then win.\nKEY CARDS: Boss, the Mole; Back\nOPENING HANDS: Two shovels\nWATCH FOR: Floods")
+
+    def deck(self, text="Dig."):
+        c = lambda name, category, quantity=1, **more: {"quantity": quantity, "categories": [category], "card": {"oracleCard": {"name": name, **more}}}
+        side = {"name": "Front", "manaCost": "{G}", "types": ["Sorcery"], "text": "Draw a\ncard."}
+        return {"name": "D", "categories": [{"name": "Maybe", "includedInDeck": False}], "cards": [
+            c("Front // Back", "Land", 99, faces=[side, {"name": "Back", "types": ["Land"], "text": ""}]), c("Idea", "Maybe"), c("Extra", "Sideboard"),
+            c("Boss, the Mole", "Commander", manaCost="{R}", superTypes=["Legendary"], types=["Creature"], subTypes=["Mole"], power="8", toughness="4", text=text)]}
+
+    def review(self, *replies, deck=None):
+        FakeSession.replies, FakeSession.prompts, FakeSession.contexts = list(replies), [], []
+        with mock.patch.dict(PROVIDERS, claude=FakeSession):
+            return deck_notes.review(deck or self.deck(), "claude:opus")
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        deck_notes.stopping.clear()
+        patch = mock.patch.object(deck_notes, "CACHE", self.folder / "cache")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_the_reviewer_reads_the_cards_that_are_played(self):
+        self.assertEqual(deck_notes.sheet(self.deck()), "Commander:\n1 Boss, the Mole {R}: Legendary Creature - Mole 8/4. Dig.\n\n"
+                         "Deck:\n99 Front {G}: Sorcery. Draw a card. // Back: Land.")
+
+    def test_a_note_is_kept_until_the_deck_changes(self):
+        self.assertEqual(self.review(self.NOTE), (self.NOTE, 0))
+        self.assertEqual(deck_notes.saved(self.deck(), "claude:opus"), self.NOTE)
+        self.assertIsNone(deck_notes.saved(self.deck("Dig twice."), "claude:opus"))
+        self.assertIsNone(deck_notes.saved(self.deck(), "claude:haiku"))
+
+    def test_a_wrong_note_is_written_again(self):
+        self.assertEqual(self.review(self.NOTE.replace("Back", "Sol Ring"), self.NOTE)[0], self.NOTE)
+        self.assertIn("Sol Ring", FakeSession.prompts[1])
+        self.assertEqual(self.review(TimeoutError("slow"), self.NOTE)[0], self.NOTE)
+        self.assertIn("Commander:", FakeSession.prompts[1])  # a fresh session has not seen the deck
+        for bad in ("Sure! " + self.NOTE, self.NOTE.replace("WATCH FOR: Floods", ""), self.NOTE.replace("Floods", "")):
+            with self.assertRaisesRegex(RuntimeError, "these parts"):
+                self.review(bad, bad)
+
+    def test_names_as_a_model_writes_them(self):
+        note = lambda cards: self.NOTE.replace("Boss, the Mole; Back", cards)
+        known = {"urza's saga", "m.o.d.o.k.", "sol ring"}
+        self.assertIsNone(deck_notes.trouble(note("Urza\u2019s Saga; M.O.D.O.K.; Sol Ring."), known))
+        self.assertIn("Sol Rin", deck_notes.trouble(note("Sol Rin"), known))
+
+    def test_a_note_that_cannot_be_kept_is_still_used(self):
+        (self.folder / "cache").write_text("a file where the folder should be")
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            self.assertEqual(self.review(self.NOTE)[0], self.NOTE)
+        self.assertIn("Could not keep", said.getvalue())
+
+    def write(self, review, *names):
+        """Reviews decks with these names, all different, with a stand-in for review(). Returns how many were started."""
+        decks, started = [{"name": n, "source": self.deck(n)} for n in names], []
+        def one(deck, _):
+            started.append(deck)
+            return review(deck)
+        try:
+            with mock.patch("gauntlet.review", one), contextlib.redirect_stdout(io.StringIO()):
+                write_notes(range(len(decks)), decks, "claude:opus")
+        finally:
+            self.started = len(started)
+        return decks
+
+    def test_a_model_that_answered_once_is_not_gone(self):
+        for replies, gone in ((["no", TimeoutError("slow")], False), ([TimeoutError("slow")] * 2, True)):
+            with self.assertRaisesRegex(deck_notes.ReviewError, "slow") as e:
+                self.review(*replies)
+            self.assertEqual(e.exception.unreachable, gone)
+
+    def test_no_game_without_the_notes(self):
+        def bad(unreachable):
+            def review(_):
+                if deck_notes.stopping.is_set():
+                    raise deck_notes.ReviewError("stopped", 0, True)
+                raise deck_notes.ReviewError("no", 0.1, unreachable)
+            return review
+        with self.assertRaises(SystemExit) as e:
+            self.write(bad(False), "A", "B")
+        self.assertRegex(str(e.exception), "(A|B): claude:opus wrote no usable notes: no\n(A|B): (.|\n)*--no-notes")
+        with self.assertRaises(SystemExit) as e:  # a model that is gone is not asked about every deck
+            self.write(bad(True), *"ABCDEFGHIJ")
+        self.assertLess(str(e.exception).count("no usable notes"), 10)
+
+    def test_the_same_deck_is_read_once(self):
+        decks = self.write(lambda d: (self.NOTE, 0.5), "A", "B", "A")
+        self.assertEqual((self.started, [d["notes"] for d in decks]), (2, [self.NOTE] * 3))
+
+    def test_an_interrupt_starts_no_more_reviews(self):
+        opened, closed, waiting = [], [], threading.Event()
+        class Slow(FakeSession):
+            def __init__(self, *_):
+                super().__init__()
+                opened.append(self)
+                self.gone = threading.Event()
+            def ask(self, text):
+                if len(opened) >= 4:
+                    waiting.set()
+                self.gone.wait(5)
+                raise RuntimeError("exited")
+            def close(self):
+                closed.append(self)
+                self.gone.set()
+        def interrupt(_):
+            waiting.wait(5)
+            raise KeyboardInterrupt
+        decks = [{"name": n, "source": self.deck(n)} for n in "ABCDEFGHIJ"]
+        with mock.patch.dict(PROVIDERS, claude=Slow), mock.patch("gauntlet.as_completed", interrupt):
+            with self.assertRaisesRegex(SystemExit, "Stopped"):
+                write_notes(range(10), decks, "claude:opus")
+        self.assertEqual((len(opened), set(opened) <= set(closed), deck_notes.sessions), (4, True, set()))
+
+    def run_main(self, *words, replies=()):
+        """The whole program without Forge, Archidekt or a model. Returns what each game was told and the results folder."""
+        opened, games = [], []
+        class Reviewer(FakeSession):
+            def __init__(self, model, effort, system, cwd):
+                super().__init__()
+                opened.append(self)
+        def play(game, seats, by_deck, args, jar, out):
+            files = note_files(seats, by_deck, out)
+            games.append([(deck + 1, Path(f).name, f != "-" and Path(f).read_text().split("\n")[0]) for deck, f in zip(seats, files)])
+            return {"game": game + 1, "status": "won", "winner": 1, "seats": [s + 1 for s in seats], "players": by_deck, "turns": 4, "rounds": 1,
+                    "wall_s": 1, "models": {}}
+        FakeSession.replies, FakeSession.prompts, FakeSession.contexts = list(replies), [], []
+        java, jar = self.folder / "java", self.folder / "forge-gui-desktop-x-jar-with-dependencies.jar"
+        java.touch(), jar.touch()
+        with mock.patch.multiple(gauntlet, ROOT=self.folder, FORGE=self.folder, JAVA=java, recorder_is_built=lambda: True, play=play,
+                                 fetch=lambda id_: {**self.deck(f"Dig {id_}."), "name": f"D{id_}"}, problem=lambda p, e: checked.append((p, e)),
+                                 forge_names=lambda: {"Boss, the Mole": "Boss, the Mole", "Front // Back": "Front"}, catch_signals=lambda: None), \
+             mock.patch.dict(PROVIDERS, claude=Reviewer), mock.patch("sys.argv", ["gauntlet.py", *words]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            checked = self.checked = []
+            gauntlet.main()
+        self.opened = opened
+        out = max((self.folder / "results").iterdir(), key=lambda p: p.stat().st_mtime_ns)
+        summary = json.loads((out / "summary.json").read_text())
+        for run in (self.folder / "results").iterdir():
+            run.rename(self.folder / f"done-{len(list(self.folder.iterdir()))}")  # two runs in one second would share a name
+        return games, summary["settings"]["reviewer"]
+
+    def test_the_whole_run(self):
+        four, notes = ["1", "2", "3", "4"], [self.NOTE.replace("Moles", f"Moles {i}") for i in range(4)]
+        games, reviewer = self.run_main(*four, "-n", "1")
+        self.assertEqual((reviewer, self.opened, self.checked, games), (None, [], [], [[(i, "-", False) for i in (1, 2, 3, 4)]]))
+        games, reviewer = self.run_main(*four, "-n", "1", "--claude", "haiku", "--no-notes")
+        self.assertEqual((reviewer, self.opened, games), (None, [], [[(i, "-", False) for i in (1, 2, 3, 4)]]))
+
+        with mock.patch("gauntlet.ThreadPoolExecutor", lambda n: ThreadPoolExecutor(1)):  # in order, so each deck has a known note
+            games, reviewer = self.run_main(*four, "-n", "2", "--claude", "haiku", replies=notes)
+        self.assertEqual((reviewer, self.checked), ("claude:opus", [("claude:haiku", "low"), ("claude:opus", "medium")]))
+        self.assertEqual([s.patience for s in self.opened], [deck_notes.PATIENCE] * 4)
+        expected = [[(d, f"deck{d}.md", f"THEMES: Moles {d - 1}") for d in seats] for seats in ([1, 2, 3, 4], [2, 3, 4, 1])]
+        self.assertEqual(games, expected)
+        games, _ = self.run_main(*four, "-n", "2", "--claude", "haiku")  # kept, so nobody is asked
+        self.assertEqual((sorted(games), self.opened, self.checked), (expected, [], [("claude:haiku", "low")]))
+
+    def test_the_player_command(self):
+        """What play() starts has to be what model_player.py reads."""
+        (self.folder / "notes").mkdir()
+        (self.folder / "notes/deck1.md").write_text("note 1")
+        args = options(["1", "2", "3", "4", "--claude", "haiku", "--against-forge", "-n", "1"])
+        class Started(Exception):
+            pass
+        with mock.patch("gauntlet.subprocess.Popen", side_effect=Started) as popen, self.assertRaises(Started):
+            gauntlet.play(0, [1, 0, 2, 3], ["claude:haiku", "claude:haiku", "forge", "forge"], args, "x.jar", self.folder)
+        command = next(a for a in popen.call_args[0][0] if a.startswith("-Dgauntlet.player.command=")).partition("=")[2].split("\n")
+        with mock.patch("sys.argv", command[1:]), mock.patch("sys.stdin", io.StringIO()), mock.patch("model_player.Players") as made:
+            model_player.main()
+        effort, out, players, notes = made.call_args[0]
+        self.assertEqual((effort, Path(out).name, players), ("low", "game-001-models.json", ["claude:haiku", "claude:haiku", "forge", "forge"]))
+        self.assertEqual(notes, ["-", str(self.folder / "notes/deck1.md"), "-", "-"])
+
+    def test_patience(self):
+        session = model_player.ProcessSession.__new__(ClaudeSession)
+        session.lines, session.proc, session.name = queue.Queue(), mock.Mock(), "claude"
+        session.patience = 0.05
+        started = time.monotonic()
+        with self.assertRaisesRegex(TimeoutError, "0.05 s"):
+            session.ask("Hello?")
+        self.assertLess(time.monotonic() - started, 0.9)
+
+    def test_only_decks_a_model_plays_are_read(self):
+        def read(*players, n="8", against=()):
+            args = options([*(["1"] if against else "1234"), *against, "--players", *players, "-n", n])
+            return decks_to_review(schedule(args, 7 if against else 4))
+        self.assertEqual(read("forge"), [])
+        self.assertEqual(read("a", "forge", n="1"), [0, 1])
+        self.assertEqual(read("a", "forge", against=("--against", "f")), [0])
+        self.assertEqual(read("a", n="1", against=("--against", "f")), sorted(pool_seatings(6, 1)[0]))
+
+    def test_each_seat_gets_the_note_on_its_own_deck(self):
+        (self.folder / "notes").mkdir()
+        for i in (1, 6, 7):
+            (self.folder / f"notes/deck{i}.md").write_text(f"note {i}")
+        files = note_files([5, 0, 6, 2], ["claude:x"] * 6 + ["forge"], self.folder)
+        self.assertEqual([Path(f).name for f in files], ["deck6.md", "deck1.md", "-", "-"])
+        systems = []
+        class Listening(FakeSession):
+            def __init__(self, model, effort, system, cwd):
+                super().__init__()
+                systems.append(system)
+        FakeSession.replies, FakeSession.contexts = ["PICK: 1"] * 4, [90_000, 1000, 1000, 1000]
+        with mock.patch.dict(PROVIDERS, claude=Listening):
+            players = Players("low", self.folder / "game-models.json", ["claude:x"] * 4, files)
+            for seat in (0, 0, 1, 2):  # the first seat starts over in between
+                players.answer({**question(), "name": "Same name", "turn": 3, "deck": ["Bolt"], "seat": seat})
+            players.close()
+        self.assertEqual([[n for n in ("note 1", "note 6", "note 7") if n in s] for s in systems], [["note 6"], ["note 6"], ["note 1"], []])
+
+    def test_who_reviews(self):
+        who = lambda *words: options(["1", "2", "3", "4", *words]).reviewer
+        self.assertEqual([who(), who("--claude", "haiku"), who("--players", "codex:luna", "forge"), who("--players", "codex:luna", "claude:haiku"),
+                          who("--claude", "haiku", "--no-notes"), who("--claude", "haiku", "--reviewer", "gemini:x")],
+                         [None, "claude:opus", "codex:luna", "claude:opus", None, "gemini:x"])
+        for bad in (["--reviewer", "claude:opus"], ["--claude", "haiku", "--no-notes", "--reviewer", "claude:opus"],
+                    ["--claude", "haiku", "--reviewer", "forge"]):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                who(*bad)
+
+
 class Codex(unittest.TestCase):
     TURN = {"method": "turn/completed", "params": {"turn": {"status": "completed"}}}
 
@@ -193,6 +425,17 @@ class Gemini(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, r"HTTP 400: bad key \*\*\*$"):
             self.ask(400, self.ANSWER)
         self.assertEqual(len(self.sent), 1)
+
+    def test_it_can_be_stopped_while_it_waits(self):
+        hold = threading.Event()
+        self.addCleanup(hold.set)
+        session = GeminiSession("helium", "low", "Rules", "/")
+        with mock.patch.object(session, "request", lambda body: hold.wait(5)):
+            threading.Timer(0.05, session.close).start()
+            started = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, "stopped"):
+                session.ask("Hello?")
+        self.assertLess(time.monotonic() - started, 2)
 
     def test_a_lost_connection_is_tried_again(self):
         for lost in (http.client.IncompleteRead(b""), ConnectionResetError("reset"), TimeoutError()):

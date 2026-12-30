@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Plays the AI models' seats in one Forge game. gauntlet.py --players starts it; see Model.java.
 
-    model_player.py EFFORT OUT.json PLAYER PLAYER PLAYER PLAYER    # one per seat, such as codex:gpt-6-luna or forge
+    model_player.py EFFORT OUT.json PLAYER PLAYER PLAYER PLAYER [NOTES NOTES NOTES NOTES]
+
+One player per seat, such as codex:gpt-6-luna or forge, then for each seat a file with notes on its deck, or - for none.
 
 Reads one question per line and answers each with one line. Every seat has its own
 conversation, so no seat learns what another one holds.
@@ -46,6 +48,12 @@ it is good for you. A creature that attacks cannot block for the next three play
 Always answer in exactly this form, nothing before or after it:
 PICK: <answer>
 WHY: <one short sentence>"""
+
+NOTES = """
+
+A reviewer who read every card in your deck wrote these notes. Where they differ from the general advice above, \
+follow the notes. The table in front of you comes before both.
+"""
 
 FORMS = {
     "one": "PICK one number, or 0 to pass.",
@@ -123,6 +131,7 @@ Reply = namedtuple("Reply", "text models input cached output")  # models that an
 class Session:
     """One seat's conversation with a model. ask() returns a Reply, or raises TimeoutError / RuntimeError."""
     cost = None  # in dollars, if the provider tells
+    patience = ANSWER_TIME
 
     def __init__(self):
         self.known, self.context = set(), 0
@@ -162,7 +171,7 @@ class ProcessSession(Session):
             try:
                 line = self.lines.get(timeout=max(0.01, deadline - time.monotonic()))
             except queue.Empty:
-                raise TimeoutError(f"no answer in {ANSWER_TIME} s") from None
+                raise TimeoutError(f"no answer in {self.patience} s") from None
             if line is None:
                 raise RuntimeError(f"{self.name} exited")
             try:
@@ -199,7 +208,7 @@ class ClaudeSession(ProcessSession):
 
     def ask(self, text):
         self.send({"type": "user", "message": {"role": "user", "content": text}})
-        deadline = time.monotonic() + ANSWER_TIME
+        deadline = time.monotonic() + self.patience
         while (m := self.receive(deadline)).get("type") != "result":
             pass
         u = {k: v or 0 for k, v in (m.get("usage") or {}).items() if k.endswith("_tokens")}
@@ -255,7 +264,7 @@ class CodexSession(ProcessSession):
         return self.requests
 
     def call(self, method, **params):
-        number, deadline = self.request(method, **params), time.monotonic() + ANSWER_TIME
+        number, deadline = self.request(method, **params), time.monotonic() + self.patience
         while True:
             m = self.receive(deadline)
             if m.get("id") == number and "method" not in m:
@@ -265,7 +274,7 @@ class CodexSession(ProcessSession):
 
     def ask(self, text):
         number = self.request("turn/start", threadId=self.thread, input=[{"type": "text", "text": text}], effort=self.effort)
-        deadline, answer, new, cached, output = time.monotonic() + ANSWER_TIME, "", 0, 0, 0
+        deadline, answer, new, cached, output = time.monotonic() + self.patience, "", 0, 0, 0
         while True:
             m = self.receive(deadline)
             method, params = m.get("method"), m.get("params") or {}
@@ -298,6 +307,7 @@ class GeminiSession(Session):
         super().__init__()
         self.model, self.effort = model, effort
         self.messages = [{"role": "system", "content": system}]
+        self.answers = queue.Queue()
 
     @staticmethod
     def missing():
@@ -315,10 +325,26 @@ class GeminiSession(Session):
         return Reply(answer, [m.get("model") or self.model], sent - cached, cached, total - sent)  # the rest is answer and thinking
 
     def post(self, body):
+        """Waits for the answer in a way that close() can end; a web request itself cannot be called off."""
+        def work():
+            try:
+                self.answers.put(self.request(body))
+            except Exception as e:
+                self.answers.put(e)
+        threading.Thread(target=work, daemon=True).start()
+        answer = self.answers.get()
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def close(self):
+        self.answers.put(RuntimeError("stopped"))
+
+    def request(self, body):
         key = os.environ["GEMINI_API_KEY"].strip()
         request = urllib.request.Request(self.URL, json.dumps(body).encode(), {
             "Authorization": "Bearer " + key, "Content-Type": "application/json", "User-Agent": "mtg-gauntlet/1.0"})
-        deadline, pause = time.monotonic() + ANSWER_TIME, 2
+        deadline, pause = time.monotonic() + self.patience, 2
         while True:
             try:
                 try:
@@ -372,8 +398,9 @@ def problem(player, effort):
 
 
 class Players:
-    def __init__(self, effort, out, seats):
+    def __init__(self, effort, out, seats, notes=()):
         self.effort, self.out, self.seats = effort, Path(out), seats
+        self.notes = [NOTES + Path(n).read_text(encoding="utf-8") if n != "-" else "" for n in notes or ["-"] * len(seats)]
         self.sessions, self.decks, self.history = {}, {}, {}
         models = [p for p in dict.fromkeys(seats) if p != "forge"]
         self.failures = [0] * len(seats)  # per seat, or a good one would hide that another is gone
@@ -389,7 +416,7 @@ class Players:
             return old, ""
         if old:
             self.drop(seat)
-        system = RULES.format(name=q["name"]) + "\n\nYour deck: " + ", ".join(self.decks.setdefault(seat, q["deck"]))
+        system = RULES.format(name=q["name"]) + "\n\nYour deck: " + ", ".join(self.decks.setdefault(seat, q["deck"])) + self.notes[seat]
         self.sessions[seat] = open_session(self.seats[seat], self.effort, system, self.cwd.name)
         past = self.history.get(seat, [])[-15:]
         return self.sessions[seat], "Your latest decisions in this game:\n" + "\n".join(past) + "\n\n" if past else ""
@@ -472,7 +499,7 @@ class Players:
 
 
 def main():
-    players = Players(*sys.argv[1:3], sys.argv[3:])
+    players = Players(*sys.argv[1:3], sys.argv[3:7], sys.argv[7:])
     try:
         for line in sys.stdin:
             q = json.loads(line)
