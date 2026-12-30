@@ -123,7 +123,7 @@ def stop_all():
 
 def review(deck, reviewer):
     """Have the deck reviewed and keep the note. Returns it and its cost in dollars, 0 if unknown, or raises ReviewError."""
-    known, session, cost, wrong, unreachable = names(deck), None, 0, "stopped", True
+    known, session, cost, wrong, unreachable = names(deck), None, 0, "stopped", True  # until it answers once
 
     def close():
         nonlocal session, cost
@@ -151,7 +151,7 @@ def review(deck, reviewer):
                         break
                     ask = f"{wrong}\nWrite the whole note again with that corrected."
                 except (TimeoutError, RuntimeError) as e:
-                    wrong, unreachable = str(e), True
+                    wrong = str(e)
                     close()  # start over with a fresh one
         finally:
             close()

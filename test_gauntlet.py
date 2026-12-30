@@ -210,6 +210,12 @@ class Notes(unittest.TestCase):
             self.started = len(started)
         return decks
 
+    def test_a_model_that_answered_once_is_not_gone(self):
+        for replies, gone in ((["no", TimeoutError("slow")], False), ([TimeoutError("slow")] * 2, True)):
+            with self.assertRaisesRegex(deck_notes.ReviewError, "slow") as e:
+                self.review(*replies)
+            self.assertEqual(e.exception.unreachable, gone)
+
     def test_no_game_without_the_notes(self):
         def bad(unreachable):
             def review(_):
@@ -419,6 +425,17 @@ class Gemini(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, r"HTTP 400: bad key \*\*\*$"):
             self.ask(400, self.ANSWER)
         self.assertEqual(len(self.sent), 1)
+
+    def test_it_can_be_stopped_while_it_waits(self):
+        hold = threading.Event()
+        self.addCleanup(hold.set)
+        session = GeminiSession("helium", "low", "Rules", "/")
+        with mock.patch.object(session, "request", lambda body: hold.wait(5)):
+            threading.Timer(0.05, session.close).start()
+            started = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, "stopped"):
+                session.ask("Hello?")
+        self.assertLess(time.monotonic() - started, 2)
 
     def test_a_lost_connection_is_tried_again(self):
         for lost in (http.client.IncompleteRead(b""), ConnectionResetError("reset"), TimeoutError()):

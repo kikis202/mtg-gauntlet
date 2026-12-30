@@ -307,6 +307,7 @@ class GeminiSession(Session):
         super().__init__()
         self.model, self.effort = model, effort
         self.messages = [{"role": "system", "content": system}]
+        self.answers = queue.Queue()
 
     @staticmethod
     def missing():
@@ -324,6 +325,22 @@ class GeminiSession(Session):
         return Reply(answer, [m.get("model") or self.model], sent - cached, cached, total - sent)  # the rest is answer and thinking
 
     def post(self, body):
+        """Waits for the answer in a way that close() can end; a web request itself cannot be called off."""
+        def work():
+            try:
+                self.answers.put(self.request(body))
+            except Exception as e:
+                self.answers.put(e)
+        threading.Thread(target=work, daemon=True).start()
+        answer = self.answers.get()
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def close(self):
+        self.answers.put(RuntimeError("stopped"))
+
+    def request(self, body):
         key = os.environ["GEMINI_API_KEY"].strip()
         request = urllib.request.Request(self.URL, json.dumps(body).encode(), {
             "Authorization": "Bearer " + key, "Content-Type": "application/json", "User-Agent": "mtg-gauntlet/1.0"})

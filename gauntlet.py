@@ -225,32 +225,31 @@ def catch_signals():
 
 def write_notes(todo, decks, reviewer):
     """Have the decks in todo reviewed, a few at a time, and add the notes."""
-    total, bad = 0, []
+    bad = []
     same = {}  # the same deck can be in the game twice
     for i in todo:
         same.setdefault(cached(decks[i]["source"], reviewer), []).append(decks[i])
     deck_notes.stopping.clear()
-    pool = ThreadPoolExecutor(4)
+    pool, jobs = ThreadPoolExecutor(4), {}
     try:
         jobs = {pool.submit(review, group[0]["source"], reviewer): group for group in same.values()}
         for job in as_completed(jobs):
             try:
-                note, cost = job.result()
+                note, _ = job.result()
                 for deck in jobs[job]:
                     deck["notes"] = note
             except ReviewError as e:
-                cost = e.cost
                 if not deck_notes.stopping.is_set():
                     bad.append(f"{jobs[job][0]['name']}: {reviewer} wrote no usable notes: {e}")
                     if e.unreachable:  # the other decks would only fail the same way, slowly
                         deck_notes.stop_all()
-            total += cost
     except KeyboardInterrupt:
         bad = ["Stopped."]
     finally:
         deck_notes.stop_all()
         pool.shutdown(cancel_futures=True)
-    if total:
+    ended = [(job.exception(), job) for job in jobs if job.done() and not job.cancelled()]
+    if total := sum(getattr(e, "cost", 0) if e else job.result()[1] for e, job in ended):
         print(f"The notes are worth ${total:.2f} at API prices")
     if bad:
         sys.exit("\n".join([*bad, "No games played. Finished notes are kept. " + NOTES_HINT]))
@@ -503,11 +502,13 @@ def main():
     if todo and (args.reviewer, deck_notes.EFFORT) not in ask:
         ask.append((args.reviewer, deck_notes.EFFORT))
     with ThreadPoolExecutor(3) as checks:
-        for (player, _), trouble in zip(ask, checks.map(lambda a: problem(*a), ask)):
-            if trouble:
+        failed = set()
+        for (player, effort), trouble in zip(ask, checks.map(lambda a: problem(*a), ask)):
+            if trouble and player not in failed:
                 bad = True
+                failed.add(player)
                 print(f"{player} {trouble}", file=sys.stderr)
-                if player not in models:
+                if (player, effort) not in [(m, args.effort) for m in models]:
                     print(f"It was to write the notes on the decks. {NOTES_HINT}", file=sys.stderr)
     if bad:
         sys.exit("No games played.")
