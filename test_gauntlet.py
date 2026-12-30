@@ -9,9 +9,9 @@ from pathlib import Path
 from unittest import mock
 
 from model_player import PROVIDERS, CodexSession, GeminiSession, Players, Reply, Session, letter, problem, prompt, read_answer
-from gauntlet import (convert, deck_id, deck_players, options, parse, pool_report, pool_seatings, read_opponents, schedule,
+from gauntlet import (convert, deck_id, deck_players, options, parse, pool_report, pool_seatings, read_opponents, rounds, schedule,
                       seat_players, seating, winning_player)
-from replay import build, load, shorten
+from replay import build, load, number_rounds, shorten
 
 WIN = """Turn: Turn 31 (Ai(2)-B)
 Game Outcome: Ai(1)-A has lost because life total reached 0
@@ -315,6 +315,14 @@ class Parse(unittest.TestCase):
         r = parse(WIN, [2, 3, 0, 1])
         self.assertEqual((r["status"], r["winner"], r["turns"], r["game_s"]), ("won", 4, 31, 45.0))
 
+    def test_rounds_are_loops_around_the_table(self):
+        # Player 2 is out after the first round, and player 3 takes an extra turn in the second.
+        self.assertEqual(list(rounds(enumerate("12341334134", 1)).values()), [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3])
+        self.assertEqual(rounds([]), {})
+        log = "".join(f"Turn: Turn {n} (Ai({p})-X)\n" for n, p in enumerate("123413", 1))
+        r = parse(log, [0, 1, 2, 3])
+        self.assertEqual((r["turns"], r["rounds"]), (6, 2))
+
     def test_expired_clock_is_never_a_win(self):
         r = parse("Stopping slow match as draw\n" + FAKE, [0, 1, 2, 3])
         self.assertEqual((r["status"], r["winner"]), ("timeout", None))
@@ -372,7 +380,7 @@ class Replay(unittest.TestCase):
     ROWS = [{"kind": "players", "players": [{"id": 0, "name": "Ai(1)-A </script> - Set"}, {"id": 1, "name": "Ai(2)-B - Set"}]},
             {"kind": "card", "id": "7", "name": "Clone", "token": True},
             {"kind": "card", "id": "7~1", "name": "Copied", "token": True},
-            {"kind": "play", "player": 0, "log": [["TURN", "Ai(2)-B - Set waits"]]}]
+            {"kind": "play", "player": 0, "turn": 1, "log": [["TURN", "Ai(2)-B - Set waits"]]}]
 
     def recording(self, tail=""):
         folder = tempfile.TemporaryDirectory()
@@ -390,6 +398,13 @@ class Replay(unittest.TestCase):
         shorten(players, steps)
         self.assertEqual([p["name"] for p in players], ["A </script>", "B"])
         self.assertEqual(steps[0]["log"][0][1], "B waits")
+
+    def test_rounds_replace_turn_numbers(self):
+        steps = [{"turn": 0, "log": []}, {"turn": 2, "log": [["TURN", "Turn 1 (Ai(1)-A)"], ["TURN", "Turn 2 (Ai(2)-B (x))"]]},
+                 {"turn": 3, "log": [["TURN", "Turn 3 (Ai(1)-A)"], ["DAMAGE", "Turn 9 (no)"]]}]
+        number_rounds(steps)
+        self.assertEqual([s["round"] for s in steps], [0, 1, 2])
+        self.assertEqual([e[1] for s in steps for e in s["log"]], ["Round 1 (Ai(1)-A)", "Round 1 (Ai(2)-B (x))", "Round 2 (Ai(1)-A)", "Turn 9 (no)"])
 
     def test_deck_name_cannot_close_the_script(self):
         page = build(self.recording()).read_text()

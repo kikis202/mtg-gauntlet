@@ -222,8 +222,8 @@ const y = life => H - 4 - Math.max(0, Math.min(life, top_)) / top_ * (H - 10);
 const svg = (tag, a) => { const e = document.createElementNS("http://www.w3.org/2000/svg", tag); for (const k in a) e.setAttribute(k, a[k]); return e; };
 function drawChart() {
   const c = $("chart"); c.setAttribute("viewBox", `0 0 ${W} ${H}`);
-  let turn = null;
-  S.forEach((s, i) => { if (s.turn !== turn) { turn = s.turn; if (turn % 4 === 1) c.append(svg("line", { class: "turn", x1: x(i), x2: x(i), y1: 0, y2: H })); } });
+  let round = 0;
+  S.forEach((s, i) => { if (s.round !== round) { round = s.round; c.append(svg("line", { class: "turn", x1: x(i), x2: x(i), y1: 0, y2: H })); } });
   P.forEach((p, n) => {
     let d = "", dead = false;
     S.forEach((s, i) => {
@@ -290,8 +290,8 @@ function drawCall() {
   const kids = [];
   if (s.kind !== "mulligan" && s.kind !== "end") {
     const whose = s.active === s.player ? "own turn" : `${nameOf(s.active)}'s turn`;
-    kids.push(el("p", { class: "when" }, `${nameOf(s.player)}, turn ${s.turn} (${whose}), ${PHASES[s.phase] ?? s.phase.toLowerCase()}`));
-  } else kids.push(el("p", { class: "when" }, s.kind === "end" ? `Turn ${s.turn}` : `${nameOf(s.player)}, before the game`));
+    kids.push(el("p", { class: "when" }, `${nameOf(s.player)}, round ${s.round} (${whose}), ${PHASES[s.phase] ?? s.phase.toLowerCase()}`));
+  } else kids.push(el("p", { class: "when" }, s.kind === "end" ? `Round ${s.round}` : `${nameOf(s.player)}, before the game`));
   kids.push(el("h2", {}, headline(s)));
   const model = !!s.by; // a model decided this, not Forge's AI
   if (model && s.why) kids.push(el("p", { class: "said" }, s.why));
@@ -352,7 +352,7 @@ function judge(v) {
   document.querySelectorAll(".verdict button").forEach(b => b.setAttribute("aria-pressed", String(notes[at]?.verdict === b.dataset.v)));
 }
 function saveNotes() {
-  const rows = Object.entries(notes).map(([i, n]) => ({ step: +i, turn: S[i].turn, player: nameOf(S[i].player), decision: headline(S[i]), ...n }));
+  const rows = Object.entries(notes).map(([i, n]) => ({ step: +i, round: S[i].round, turn: S[i].turn, player: nameOf(S[i].player), decision: headline(S[i]), ...n }));
   const a = el("a", { href: URL.createObjectURL(new Blob([JSON.stringify({ game: G.id, verdicts: rows }, null, 2)], { type: "application/json" })), download: G.id.replace("/", "-") + "-verdicts.json" });
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
@@ -437,7 +437,7 @@ function show(i) {
   const s = S[i];
   $("now").setAttribute("x1", x(i)); $("now").setAttribute("x2", x(i));
   $("chart").setAttribute("aria-valuemin", 1); $("chart").setAttribute("aria-valuemax", S.length); $("chart").setAttribute("aria-valuenow", i + 1);
-  $("chart").setAttribute("aria-valuetext", `Turn ${s.turn}`);
+  $("chart").setAttribute("aria-valuetext", s.round ? `Round ${s.round}` : "Before the game");
   $("legend").replaceChildren(...P.map((p, n) => { const r = s.players.find(r => r[0] === p.id); return el("li", { class: `seat${n}${r[4] ? "" : " out"}` }, `${p.name} ${r[1]}`); }));
   const shown = S.map((_, k) => k).filter(visible), pos = shown.indexOf(i);
   $("count").textContent = pos < 0 ? `${count(shown.length, "decision")}` : `${pos + 1} of ${shown.length}`;

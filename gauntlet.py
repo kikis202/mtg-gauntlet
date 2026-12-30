@@ -286,11 +286,27 @@ def model_stats(log_path):
     return log_path.with_name(log_path.stem + "-models.json")
 
 
+def rounds(turns):
+    """The round of the table each turn belongs to, from (turn number, player) in order.
+
+    Forge numbers every player's turn. Dividing by four goes wrong once a player is out, so this counts the turns
+    of whoever has had the most. Extra turns do not start a new round.
+    """
+    taken, last, result = {}, None, {}
+    for number, player in turns:
+        if player != last:
+            taken[player] = taken.get(player, 0) + 1
+        last = player
+        result[number] = max(taken.values())
+    return result
+
+
 def parse(text, seats):
-    r = {"status": "error", "winner": None, "turns": None, "game_s": None}
-    turns = re.findall(r"^Turn: Turn (\d+)", text, re.M)
+    r = {"status": "error", "winner": None, "turns": None, "rounds": None, "game_s": None}
+    turns = re.findall(r"^Turn: Turn (\d+) \(Ai\((\d)\)", text, re.M)
     if turns:
-        r["turns"] = max(map(int, turns))
+        r["turns"] = max(int(number) for number, _ in turns)
+        r["rounds"] = max(rounds(turns).values())
     end = re.search(r"^Game Result: Game \d+ ended in (?:a Draw! Took )?(\d+) ms", text, re.M)
     if not end:
         return r
@@ -451,7 +467,7 @@ def main():
             who = decks[r["winner"] - 1]["name"] if r["winner"] else f"no winner ({r['status']})"
             if len(args.players) > 1 and r["winner"]:
                 who += f" played by {winning_player(r)}"
-            print(f"  game {r['game']:>3}: {who}, turn {r['turns']}, {r['wall_s']:.0f}s", flush=True)
+            print(f"  game {r['game']:>3}: {who}, round {r['rounds']}, {r['wall_s']:.0f}s", flush=True)
     except KeyboardInterrupt:
         print("\nStopping; unfinished games are not counted", flush=True)
     finally:

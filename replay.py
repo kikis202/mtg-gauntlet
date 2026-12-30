@@ -12,6 +12,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from gauntlet import rounds
+
 ROOT = Path(__file__).resolve().parent
 CACHE = Path.home() / ".cache/mtg-gauntlet-dl/scryfall-images.json"
 
@@ -54,6 +56,17 @@ def shorten(players, steps):
                 entry[1] = entry[1].replace(old, new)
 
 
+def number_rounds(steps):
+    """Give each step its round of the table, and the log rounds instead of Forge's turn numbers."""
+    starts = [(entry, m) for step in steps for entry in step["log"]
+              if entry[0] == "TURN" and (m := re.match(r"Turn (\d+) \((.*)\)$", entry[1]))]
+    by_turn = rounds([(int(m[1]), m[2]) for _, m in starts])
+    for entry, m in starts:
+        entry[1] = f"Round {by_turn[int(m[1])]} ({m[2]})"
+    for step in steps:
+        step["round"] = by_turn.get(step["turn"], 0)  # 0 is before the game
+
+
 def images(names):
     """Scryfall image links by card name, cached. Cards without one are shown as text."""
     try:
@@ -92,6 +105,7 @@ def images(names):
 
 def build(path, result=None):
     players, cards, steps = load(path)
+    number_rounds(steps)
     shorten(players, steps)
     names = {c["name"] for c in cards.values() if not c["token"]}
     data = {"id": f"{path.parent.name}/{path.stem}", "result": result, "players": players,

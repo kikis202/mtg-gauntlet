@@ -113,7 +113,7 @@ Each run gets a folder in `results/`:
 
 | File | What it holds |
 |---|---|
-| `summary.json` | settings, decks, and every game's winner, length and players |
+| `summary.json` | settings, decks, and every game's winner, length and players; `rounds` are full loops around the table, `turns` counts each player's turn |
 | `game-001.log` | the full game log |
 | `game-001.jsonl` | the recorded decisions, for `replay.py` |
 | `game-001-models.json` | how many questions each model got, its tokens, time and failures |
