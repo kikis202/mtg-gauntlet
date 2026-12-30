@@ -9,7 +9,8 @@ from pathlib import Path
 from unittest import mock
 
 from model_player import PROVIDERS, CodexSession, GeminiSession, Players, Reply, Session, letter, problem, prompt, read_answer
-from gauntlet import convert, deck_id, deck_players, options, parse, seat_players, seating, winning_player
+from gauntlet import (convert, deck_id, deck_players, options, parse, pool_report, pool_seatings, read_opponents, schedule,
+                      seat_players, seating, winning_player)
 from replay import build, load, shorten
 
 WIN = """Turn: Turn 31 (Ai(2)-B)
@@ -228,13 +229,13 @@ class TwoPlayers(unittest.TestCase):
     def test_twelve_games_are_fair(self):
         for player in self.BOTH:
             decks = [sum(deck_players(g, self.BOTH)[i] == player for g in range(12)) for i in range(4)]
-            seats = [sum(seat_players(g, self.BOTH)[i] == player for g in range(12)) for i in range(4)]
+            seats = [sum(seat_players(seating(g), deck_players(g, self.BOTH))[i] == player for g in range(12)) for i in range(4)]
             self.assertEqual((decks, seats), ([6] * 4, [6] * 4))
 
     def test_seats_follow_the_rotation(self):
-        self.assertEqual((seating(1), deck_players(1, self.BOTH), seat_players(1, self.BOTH)),
+        self.assertEqual((seating(1), deck_players(1, self.BOTH), seat_players(seating(1), deck_players(1, self.BOTH))),
                          ([1, 2, 3, 0], ["a", "b", "a", "b"], ["b", "a", "b", "a"]))
-        self.assertEqual(seat_players(5, ["a"]), ["a"] * 4)
+        self.assertEqual(seat_players(seating(5), deck_players(5, ["a"])), ["a"] * 4)
 
     def test_the_win_goes_to_whoever_played_the_deck(self):
         # Seat 4 wins: deck 1 in the second game, which a plays, and deck 2 in the third, which b plays.
@@ -243,6 +244,70 @@ class TwoPlayers(unittest.TestCase):
             r = {**parse(log, seating(game)), "players": deck_players(game, self.BOTH)}
             self.assertEqual((r["winner"], winning_player(r)), (seating(game)[3] + 1, player))
         self.assertIsNone(winning_player({"winner": None, "players": self.BOTH * 2}))
+
+
+class OneDeck(unittest.TestCase):
+    def read(self, text):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            path = Path(d) / "decks.txt"
+            path.write_text(text)
+            return read_opponents(str(path), "1")
+
+    def test_the_file(self):
+        self.assertEqual(self.read("# rivals\n\n2  # the fast one\nhttps://archidekt.com/decks/3/x#a\r\n1\n2\n  4\n"), ["2", "3", "4"])
+        with self.assertRaisesRegex(SystemExit, "line 2: Not an Archidekt"):
+            self.read("2\nhttps://moxfield.com/decks/3\n4\n5\n")
+        with self.assertRaisesRegex(SystemExit, "at least 3"):
+            self.read("1\n2\n3\n3\n")
+        with self.assertRaisesRegex(SystemExit, "Cannot read"):
+            read_opponents("/no/such/file", "1")
+
+    def test_the_options(self):
+        args = options(["1", "--against", "f", "--claude", "haiku", "--against-forge"])
+        self.assertEqual((args.decks, args.players), (["1"], ["claude:haiku", "forge"]))
+        json.dumps(vars(args))  # they go into summary.json
+        for bad in (["1"], ["1", "2", "3", "4", "--against", "f"], ["1", "--against", ""], ["1", "2", "3", "4", "5"]):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                options(bad)
+
+    def test_the_tables_are_fair(self):
+        for size in (3, 4, 5, 6, 10, 23):
+            for games in (1, 7, 40, 60):
+                tables = pool_seatings(size, games)
+                self.assertTrue(all(len(set(t)) == 4 and t.count(0) == 1 for t in tables))
+                for counts in ([sum(d in t for t in tables) for d in range(1, size + 1)],
+                               [sum(t[seat] == 0 for t in tables) for seat in range(4)]):
+                    self.assertLessEqual(max(counts) - min(counts), 1, (size, games))
+        self.assertEqual(pool_seatings(6, 60)[:20], pool_seatings(6, 20))
+
+    def test_no_opponent_is_tied_to_a_seat_or_to_another(self):
+        spread = lambda counts: max(counts) - min(counts)
+        for size in (4, 5, 6, 8, 10):
+            tables, pool = pool_seatings(size, 60), range(1, size + 1)
+            for d in pool:
+                games = [t for t in tables if d in t]
+                self.assertLessEqual(spread([sum(t[s] == 0 for t in games) for s in range(4)]), 2, (size, d))
+                self.assertLessEqual(spread([sum(t[s] == d for t in games) for s in range(4)]), 3, (size, d))
+                self.assertLessEqual(spread([sum((t.index(d) - t.index(0)) % 4 == s for t in games) for s in (1, 2, 3)]), 3, (size, d))
+            pairs = [sum(a in t and b in t for t in tables) for a in pool for b in pool if a < b]
+            self.assertLessEqual(spread(pairs), 5, size)
+
+    def test_the_first_player_has_the_tested_deck(self):
+        args = options(["1", "--against", "f", "--players", "a", "b", "-n", "8"])
+        for seats, by_deck in schedule(args, 7):
+            self.assertEqual([p == "a" for p in seat_players(seats, by_deck)], [d == 0 for d in seats])
+        r = {**parse(WIN, [0, 6, 2, 3]), "players": by_deck}
+        self.assertEqual((r["winner"], winning_player(r)), (7, "b"))
+
+    def test_the_report(self):
+        decks = [{"name": n} for n in "MABCDE"]
+        game = lambda winner, *seats, status="won": {"status": status, "winner": winner, "seats": seats}
+        lines = pool_report([game(1, 1, 2, 3, 4), game(5, 1, 2, 3, 5), game(None, 1, 2, 3, 5, status="timeout")], decks)
+        self.assertIn("M: 1 of 2 wins (50%", lines[0])
+        self.assertEqual([line.split() for line in lines[-5:]], [
+            ["1", "0", "(0%)", "1", "(100%)", "D", "(deck", "5)"], ["2", "1", "(50%)", "0", "(0%)", "A", "(deck", "2)"], ["2", "1", "(50%)", "0", "(0%)", "B", "(deck", "3)"],
+            ["1", "1", "(100%)", "0", "(0%)", "C", "(deck", "4)"], ["0", "-", "-", "E", "(deck", "6)"]])
+        self.assertEqual(pool_report([], decks), ["No game was played to the end."])
 
 
 class Parse(unittest.TestCase):

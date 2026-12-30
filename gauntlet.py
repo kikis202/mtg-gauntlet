@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""Play four Archidekt decks against each other in Forge, several games at once.
+"""Play four Archidekt decks against each other in Forge, several games at once, or test one deck against many.
 
     ./gauntlet.py LINK LINK LINK LINK              # 10 games, 10 at a time
     ./gauntlet.py LINK LINK LINK LINK -n 40 -j 8   # 40 games, 8 at a time
     ./gauntlet.py LINK LINK LINK LINK --record     # also record the AI's decisions
     ./gauntlet.py LINK LINK LINK LINK --players claude:haiku -n 4 -j 4          # Claude plays all four decks
     ./gauntlet.py LINK LINK LINK LINK --players codex:gpt-6-luna forge -n 12    # two decks each, rotating
+    ./gauntlet.py LINK --against decks.txt -n 60   # one deck in every game, against three others from the file
 
 Forge's built-in AI plays every seat of a four-player Commander game, unless --players names a model.
 """
 import argparse
 import json
 import os
+import random
 import re
 import signal
 import subprocess
@@ -24,6 +26,7 @@ import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+from itertools import permutations
 from pathlib import Path
 
 from model_player import PROVIDERS, problem
@@ -48,13 +51,39 @@ def deck_id(link):
     return m[1]
 
 
+def read_opponents(path, tested):
+    """Deck ids from a file with one link per line. The tested deck and repeats are left out."""
+    try:
+        lines = Path(path).read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeDecodeError) as e:
+        sys.exit(f"Cannot read {path}: {e}")
+    ids = []
+    for number, line in enumerate(lines, 1):
+        link = re.sub(r"(^|\s)#.*", "", line).strip()  # a # inside a link is part of it
+        if not link:
+            continue
+        try:
+            id_ = deck_id(link)
+        except SystemExit as e:
+            sys.exit(f"{path}, line {number}: {e}")
+        if id_ == tested:
+            print(f"{path}, line {number}: skipped, this is the deck being tested")
+        elif id_ in ids:
+            print(f"{path}, line {number}: skipped, deck {id_} is already in the file")
+        else:
+            ids.append(id_)
+    if len(ids) < 3:
+        sys.exit(f"{path} needs at least 3 decks to play against, has {len(ids)}")
+    return ids
+
+
 def fetch(id_):
     req = urllib.request.Request(f"https://archidekt.com/api/decks/{id_}/", headers={"User-Agent": "mtg-gauntlet/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
             return json.load(r)
     except urllib.error.HTTPError as e:
-        sys.exit(f"Archidekt deck {id_}: HTTP {e.code} (is it private or deleted?)")
+        sys.exit(f"Archidekt deck {id_}: HTTP {e.code}{' (is it private or deleted?)' if e.code in (400, 403, 404) else ''}")
     except urllib.error.URLError as e:
         sys.exit(f"Archidekt deck {id_}: {e.reason}")
 
@@ -134,10 +163,48 @@ def seating(game):
     return [(game + i) % 4 for i in range(4)]
 
 
-def seat_players(game, players):
+def pool_seatings(opponents, games):
+    """The deck in each seat, for every game of one deck (0) against a pool (1 and up).
+
+    Opponents play equally often, give or take one game. Beyond that, each should meet the tested deck in
+    every seat, sit in every seat and at every distance after it, and share games with all the others. The
+    order never changes, so two decks tested against the same pool face the same tables.
+    """
+    pick = random.Random(0)
+    pool = range(1, opponents + 1)
+    played, met, sat, after, together = {}, {}, {}, {}, {}  # how often each thing has happened so far
+    result = []
+    for game in range(games):
+        mine, chosen = game % 4, []
+        while len(chosen) < 3:
+            chosen.append(min((d for d in pool if d not in chosen), key=lambda d: (
+                played.get(d, 0), met.get((d, mine), 0),
+                sum(together.get(frozenset((d, c)), 0) for c in chosen), pick.random())))
+        free = [seat for seat in range(4) if seat != mine]
+        order = min(permutations(chosen), key=lambda o: (
+            sum(sat.get((d, s), 0) + after.get((d, (s - mine) % 4), 0) for d, s in zip(o, free)), pick.random()))
+        for deck, seat in zip(order, free):
+            played[deck] = played.get(deck, 0) + 1
+            met[deck, mine] = met.get((deck, mine), 0) + 1
+            sat[deck, seat] = sat.get((deck, seat), 0) + 1
+            after[deck, (seat - mine) % 4] = after.get((deck, (seat - mine) % 4), 0) + 1
+        for pair in (order[:2], order[1:], order[::2]):
+            together[frozenset(pair)] = together.get(frozenset(pair), 0) + 1
+        result.append([*order[:mine], 0, *order[mine:]])
+    return result
+
+
+def schedule(args, decks):
+    """For every game: the deck in each seat, and who plays each deck."""
+    if args.against:  # the first player has the tested deck, the last one all the others
+        by_deck = [args.players[0]] + [args.players[-1]] * (decks - 1)
+        return [(seats, by_deck) for seats in pool_seatings(decks - 1, args.games)]
+    return [(seating(game), deck_players(game, args.players)) for game in range(args.games)]
+
+
+def seat_players(seats, by_deck):
     """Who plays in each seat, in the order Forge numbers them."""
-    decks = deck_players(game, players)
-    return [decks[deck] for deck in seating(game)]
+    return [by_deck[deck] for deck in seats]
 
 
 def winning_player(result):
@@ -149,9 +216,8 @@ def models_in(players):
     return [p for p in players if p != "forge"]
 
 
-def play(game, args, jar, out):
+def play(game, seats, by_deck, args, jar, out):
     """Run one game in its own Forge process and return its result, or None if stopped."""
-    seats = seating(game)
     seed = args.seed + game
     log_path = out / f"game-{game + 1:03}.log"
     started = time.monotonic()
@@ -165,7 +231,7 @@ def play(game, args, jar, out):
         if args.record:
             cmd += [f"-Dgauntlet.record={log_path.with_suffix('.jsonl')}"]
         if models_in(args.players):
-            who = seat_players(game, args.players)
+            who = seat_players(seats, by_deck)
             # Java starts this in its own process group, so stop_all() and the time limit end it too.
             cmd += ["-Dgauntlet.player.command=" + "\n".join([sys.executable, str(ROOT / "model_player.py"), args.effort,
                                                              str(model_stats(log_path)), *who])]
@@ -195,7 +261,7 @@ def play(game, args, jar, out):
     result = parse(log_path.read_text(errors="replace"), seats)
     if killed and result["status"] == "error":
         result["status"] = "timeout"
-    result["players"] = deck_players(game, args.players)
+    result["players"] = by_deck
     if models := models_in(args.players):
         try:
             result["models"] = json.loads(model_stats(log_path).read_text())
@@ -253,6 +319,25 @@ def crashed(text):
     return False
 
 
+def pool_report(results, decks):
+    """Lines on how the tested deck (the first) did, overall and with each opponent at the table."""
+    counted = [r for r in results if r["status"] in ("won", "draw")]
+    if not counted:
+        return ["No game was played to the end."]
+    wins = sum(r["winner"] == 1 for r in counted)
+    lines = [f"{decks[0]['name']}: {wins} of {len(counted)} wins ({wins / len(counted):.0%}; an even share is 25%)", ""]
+    rows = []
+    for i, d in enumerate(decks[1:], 2):
+        games = [r for r in counted if i in r["seats"]]
+        ours, theirs = (sum(r["winner"] == w for r in games) for w in (1, i))
+        rows.append((ours / len(games) if games else 2, -theirs, len(games), ours, f"{d['name']} (deck {i})"))  # unplayed ones go last
+    lines += ["With this deck at the table, hardest first:", f"  {'games':>5}  {'you won':>9}  {'it won':>9}"]
+    for rate, theirs, games, ours, name in sorted(rows):
+        share = [f"{n} ({n / games:.0%})" if games else "-" for n in (ours, -theirs)]
+        lines.append(f"  {games:>5}  {share[0]:>9}  {share[1]:>9}  {name}")
+    return lines
+
+
 def available_mb():
     try:
         return int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) // 1024
@@ -262,7 +347,9 @@ def available_mb():
 
 def options(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("decks", nargs=4, metavar="LINK", help="Archidekt deck link or id")
+    ap.add_argument("decks", nargs="+", metavar="LINK", help="Archidekt deck link or id: four, or one with --against")
+    ap.add_argument("--against", metavar="FILE", help="test one deck against the decks in this file, one link per line. It plays "
+                    "every game, and the other three seats rotate through the file")
     ap.add_argument("-n", "--games", type=int, default=10, help="games to play (default 10)")
     ap.add_argument("-j", "--jobs", type=int, default=10, help="games at the same time (default 10)")
     ap.add_argument("-c", "--clock", type=int, help="seconds before a game is stopped (default 600, with a model 3600)")
@@ -271,11 +358,17 @@ def options(argv=None):
     ap.add_argument("--record", action="store_true", help="record the AI's plays, attacks, blocks and mulligans for replay.py")
     ap.add_argument("--players", nargs="+", metavar="PLAYER", help="who plays: " + ", ".join(f"{p}:MODEL" for p in PROVIDERS)
                     + " or forge. One plays all decks; two get two decks each, a different pair each game (fair after 12 "
-                    "games, or 24, 36...). Uses your login or key and its limits, and records the game. Put it after the links")
+                    "games, or 24, 36...). With --against, the first plays the tested deck and the second all others. Uses your login or key and its limits, and records the game. Put it after the links")
     ap.add_argument("--effort", default="low", choices=["low", "medium", "high"], help="how much the models think (default low)")
     ap.add_argument("--claude", metavar="MODEL", help="short for --players claude:MODEL")
     ap.add_argument("--against-forge", action="store_true", help="with --claude: short for --players claude:MODEL forge")
     args = ap.parse_args(argv)
+    if args.against == "":
+        ap.error("--against needs a file")
+    if args.against and len(args.decks) != 1:
+        ap.error("--against tests one deck: give one link, and put the others in the file")
+    if not args.against and len(args.decks) != 4:
+        ap.error("give four deck links, or one with --against FILE")
     if args.against_forge and not args.claude:
         ap.error("--against-forge needs --claude")
     if args.claude and args.players:
@@ -307,10 +400,18 @@ def main():
         sys.exit("The recorder is missing or out of date: run ./setup.sh first")
 
     ids = [deck_id(link) for link in args.decks]
+    if args.against:
+        ids += read_opponents(args.against, ids[0])
     known = forge_names()
     decks, bad = [], False
     for id_ in ids:
-        name, commanders, main_, problems = convert(fetch(id_), known)
+        try:
+            deck = fetch(id_)
+        except SystemExit as e:  # keep going, to name every bad deck at once
+            bad = True
+            print(e, file=sys.stderr)
+            continue
+        name, commanders, main_, problems = convert(deck, known)
         for p in problems:
             bad = True
             print(f"{name}: {p}", file=sys.stderr)
@@ -335,6 +436,8 @@ def main():
         (out / "decks" / f"deck{i}.dck").write_text(dck(d["name"], d["link"], *d.pop("dck")), encoding="utf-8")
         print(f"Deck {i}: {d['name']} ({' + '.join(d['commanders'])})")
     print(f"\n{args.games} games, {jobs} at a time", flush=True)
+    if args.against and args.games * 3 < len(decks) - 1:
+        print(f"Warning: {args.games} games leave some opponents out; every one plays from {-(-(len(decks) - 1) // 3)} games up", file=sys.stderr)
 
     started, results = time.monotonic(), []
     for sig in (signal.SIGTERM, signal.SIGHUP):
@@ -342,7 +445,7 @@ def main():
             signal.signal(sig, signal.default_int_handler)  # treat them like Ctrl-C
     pool = ThreadPoolExecutor(jobs)
     try:
-        for f in as_completed([pool.submit(play, g, args, jars[0], out) for g in range(args.games)]):
+        for f in as_completed([pool.submit(play, g, *table, args, jars[0], out) for g, table in enumerate(schedule(args, len(decks)))]):
             r = f.result()
             results.append(r)
             who = decks[r["winner"] - 1]["name"] if r["winner"] else f"no winner ({r['status']})"
@@ -362,9 +465,12 @@ def main():
         {"forge": jars[0].name, "settings": settings, "wall_s": wall, "decks": decks, "games": results}, indent=2))
 
     print(f"\nFinished in {wall:.0f}s")
-    for i, d in enumerate(decks, 1):
-        print(f"  {sum(r['winner'] == i for r in results):>3} wins  {d['name']}")
-    if len(args.players) > 1:
+    if args.against:
+        print("\n".join(pool_report(results, decks)))
+    else:
+        for i, d in enumerate(decks, 1):
+            print(f"  {sum(r['winner'] == i for r in results):>3} wins  {d['name']}")
+    if len(args.players) > 1 and not args.against:  # there the first player has one seat and the other three
         won = [winning_player(r) for r in results]
         print("  " + ", ".join(f"{p} won {won.count(p)}" for p in args.players))
     for status in ("draw", "timeout", "error"):
