@@ -26,6 +26,32 @@ To try it with four Star Trek precons:
 
 This plays 10 games with Forge's AI in every seat. It is free and needs no account.
 
+## Test one deck against many
+
+Put the opponents in a text file, one Archidekt link or id per line. Anything after a `#` is a note:
+
+    # my playgroup
+    https://archidekt.com/decks/27883780
+    28009052    # the fast one
+    27814567
+
+Then give your own deck and the file:
+
+    ./gauntlet.py LINK --against decks.txt -n 60
+
+Your deck plays every game. The other three seats rotate through the file, so all opponents play equally often,
+give or take a game, and nobody is stuck in one seat. The file needs at least three other decks. If your own deck
+is in it, it is skipped, so one file with all your decks works for testing each of them.
+
+At the end you see how often your deck won, where 25% is an even share, and how it did with each opponent at the
+table.
+
+To compare two versions of a deck, test each against the same file and keep both versions out of it. Then they face
+the same opponents in the same seats. Only a big difference means anything: with 100 games each, two equally good
+versions can end up about 12 points apart by luck.
+
+With two `--players`, the first plays your deck and the second plays all the others.
+
 ## Let a model play
 
 Name the players after the deck links:
@@ -34,7 +60,7 @@ Name the players after the deck links:
     ./gauntlet.py LINK LINK LINK LINK --players codex:gpt-6-luna forge -n 12 -j 6
     ./gauntlet.py LINK LINK LINK LINK --players claude:haiku gemini:gemini-helium -n 12 -j 6
 
-One player plays all four decks. Two players get two decks each, a different pair every game. Play a multiple
+One player plays all four decks. Without `--against`, two players get two decks each, a different pair every game. Play a multiple
 of 12 games, so both get every deck and every seat equally often.
 
 | Player | What it needs | Who pays |
@@ -69,6 +95,7 @@ and counts as an error.
 | Option | Default | Meaning |
 |---|---|---|
 | `--players` | `forge` | one or two players, see above |
+| `--against` | none | file with the decks to test one deck against, see above |
 | `--effort` | low | how much the models think: `low`, `medium` or `high` |
 | `-n`, `--games` | 10 | games to play |
 | `-j`, `--jobs` | 10 | games at the same time; each needs about 1.5 GB of memory |
@@ -86,7 +113,7 @@ Each run gets a folder in `results/`:
 
 | File | What it holds |
 |---|---|
-| `summary.json` | settings, decks, and every game's winner, length and players |
+| `summary.json` | settings, decks, and every game's winner, length and players; `rounds` are full loops around the table, `turns` counts each player's turn |
 | `game-001.log` | the full game log |
 | `game-001.jsonl` | the recorded decisions, for `replay.py` |
 | `game-001-models.json` | how many questions each model got, its tokens, time and failures |
@@ -100,6 +127,9 @@ out; those games count as `timeout`.
 
 - **Ten games are too few to rank decks.** They show how decks do in the AI's hands, not a person's. Forge's AI
   plays creature decks reasonably, and combo or control decks poorly.
+- **With `--against`, trust the total more than the rows.** After 100 games the total can still be off by about 8
+  points either way. Each opponent is in only some of the games, and the other two decks at the table affect those too.
+  Timeouts and errors are left out of these percentages.
 - **Timeouts skew results against slow decks.** Games with very big boards can need longer. If you see several,
   raise `-c` or lower `-j`.
 - **A seed may not replay exactly,** because Forge's AI has a time limit per decision. An overloaded machine can

@@ -9,8 +9,9 @@ from pathlib import Path
 from unittest import mock
 
 from model_player import PROVIDERS, CodexSession, GeminiSession, Players, Reply, Session, letter, problem, prompt, read_answer
-from gauntlet import convert, deck_id, deck_players, options, parse, seat_players, seating, winning_player
-from replay import build, load, shorten
+from gauntlet import (convert, deck_id, deck_players, options, parse, pool_report, pool_seatings, read_opponents, rounds, schedule,
+                      seat_players, seating, winning_player)
+from replay import build, load, number_rounds, shorten
 
 WIN = """Turn: Turn 31 (Ai(2)-B)
 Game Outcome: Ai(1)-A has lost because life total reached 0
@@ -228,13 +229,13 @@ class TwoPlayers(unittest.TestCase):
     def test_twelve_games_are_fair(self):
         for player in self.BOTH:
             decks = [sum(deck_players(g, self.BOTH)[i] == player for g in range(12)) for i in range(4)]
-            seats = [sum(seat_players(g, self.BOTH)[i] == player for g in range(12)) for i in range(4)]
+            seats = [sum(seat_players(seating(g), deck_players(g, self.BOTH))[i] == player for g in range(12)) for i in range(4)]
             self.assertEqual((decks, seats), ([6] * 4, [6] * 4))
 
     def test_seats_follow_the_rotation(self):
-        self.assertEqual((seating(1), deck_players(1, self.BOTH), seat_players(1, self.BOTH)),
+        self.assertEqual((seating(1), deck_players(1, self.BOTH), seat_players(seating(1), deck_players(1, self.BOTH))),
                          ([1, 2, 3, 0], ["a", "b", "a", "b"], ["b", "a", "b", "a"]))
-        self.assertEqual(seat_players(5, ["a"]), ["a"] * 4)
+        self.assertEqual(seat_players(seating(5), deck_players(5, ["a"])), ["a"] * 4)
 
     def test_the_win_goes_to_whoever_played_the_deck(self):
         # Seat 4 wins: deck 1 in the second game, which a plays, and deck 2 in the third, which b plays.
@@ -245,10 +246,82 @@ class TwoPlayers(unittest.TestCase):
         self.assertIsNone(winning_player({"winner": None, "players": self.BOTH * 2}))
 
 
+class OneDeck(unittest.TestCase):
+    def read(self, text):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            path = Path(d) / "decks.txt"
+            path.write_text(text)
+            return read_opponents(str(path), "1")
+
+    def test_the_file(self):
+        self.assertEqual(self.read("# rivals\n\n2  # the fast one\nhttps://archidekt.com/decks/3/x#a\r\n1\n2\n  4\n"), ["2", "3", "4"])
+        with self.assertRaisesRegex(SystemExit, "line 2: Not an Archidekt"):
+            self.read("2\nhttps://moxfield.com/decks/3\n4\n5\n")
+        with self.assertRaisesRegex(SystemExit, "at least 3"):
+            self.read("1\n2\n3\n3\n")
+        with self.assertRaisesRegex(SystemExit, "Cannot read"):
+            read_opponents("/no/such/file", "1")
+
+    def test_the_options(self):
+        args = options(["1", "--against", "f", "--claude", "haiku", "--against-forge"])
+        self.assertEqual((args.decks, args.players), (["1"], ["claude:haiku", "forge"]))
+        json.dumps(vars(args))  # they go into summary.json
+        for bad in (["1"], ["1", "2", "3", "4", "--against", "f"], ["1", "--against", ""], ["1", "2", "3", "4", "5"]):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                options(bad)
+
+    def test_the_tables_are_fair(self):
+        for size in (3, 4, 5, 6, 10, 23):
+            for games in (1, 7, 40, 60):
+                tables = pool_seatings(size, games)
+                self.assertTrue(all(len(set(t)) == 4 and t.count(0) == 1 for t in tables))
+                for counts in ([sum(d in t for t in tables) for d in range(1, size + 1)],
+                               [sum(t[seat] == 0 for t in tables) for seat in range(4)]):
+                    self.assertLessEqual(max(counts) - min(counts), 1, (size, games))
+        self.assertEqual(pool_seatings(6, 60)[:20], pool_seatings(6, 20))
+
+    def test_no_opponent_is_tied_to_a_seat_or_to_another(self):
+        spread = lambda counts: max(counts) - min(counts)
+        for size in (4, 5, 6, 8, 10):
+            tables, pool = pool_seatings(size, 60), range(1, size + 1)
+            for d in pool:
+                games = [t for t in tables if d in t]
+                self.assertLessEqual(spread([sum(t[s] == 0 for t in games) for s in range(4)]), 2, (size, d))
+                self.assertLessEqual(spread([sum(t[s] == d for t in games) for s in range(4)]), 3, (size, d))
+                self.assertLessEqual(spread([sum((t.index(d) - t.index(0)) % 4 == s for t in games) for s in (1, 2, 3)]), 3, (size, d))
+            pairs = [sum(a in t and b in t for t in tables) for a in pool for b in pool if a < b]
+            self.assertLessEqual(spread(pairs), 5, size)
+
+    def test_the_first_player_has_the_tested_deck(self):
+        args = options(["1", "--against", "f", "--players", "a", "b", "-n", "8"])
+        for seats, by_deck in schedule(args, 7):
+            self.assertEqual([p == "a" for p in seat_players(seats, by_deck)], [d == 0 for d in seats])
+        r = {**parse(WIN, [0, 6, 2, 3]), "players": by_deck}
+        self.assertEqual((r["winner"], winning_player(r)), (7, "b"))
+
+    def test_the_report(self):
+        decks = [{"name": n} for n in "MABCDE"]
+        game = lambda winner, *seats, status="won": {"status": status, "winner": winner, "seats": seats}
+        lines = pool_report([game(1, 1, 2, 3, 4), game(5, 1, 2, 3, 5), game(None, 1, 2, 3, 5, status="timeout")], decks)
+        self.assertIn("M: 1 of 2 wins (50%", lines[0])
+        self.assertEqual([line.split() for line in lines[-5:]], [
+            ["1", "0", "(0%)", "1", "(100%)", "D", "(deck", "5)"], ["2", "1", "(50%)", "0", "(0%)", "A", "(deck", "2)"], ["2", "1", "(50%)", "0", "(0%)", "B", "(deck", "3)"],
+            ["1", "1", "(100%)", "0", "(0%)", "C", "(deck", "4)"], ["0", "-", "-", "E", "(deck", "6)"]])
+        self.assertEqual(pool_report([], decks), ["No game was played to the end."])
+
+
 class Parse(unittest.TestCase):
     def test_win_maps_seat_to_deck(self):
         r = parse(WIN, [2, 3, 0, 1])
         self.assertEqual((r["status"], r["winner"], r["turns"], r["game_s"]), ("won", 4, 31, 45.0))
+
+    def test_rounds_are_loops_around_the_table(self):
+        # Player 2 is out after the first round, and player 3 takes an extra turn in the second.
+        self.assertEqual(list(rounds(enumerate("12341334134", 1)).values()), [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3])
+        self.assertEqual(rounds([]), {})
+        log = "".join(f"Turn: Turn {n} (Ai({p})-X)\n" for n, p in enumerate("123413", 1))
+        r = parse(log, [0, 1, 2, 3])
+        self.assertEqual((r["turns"], r["rounds"]), (6, 2))
 
     def test_expired_clock_is_never_a_win(self):
         r = parse("Stopping slow match as draw\n" + FAKE, [0, 1, 2, 3])
@@ -307,7 +380,7 @@ class Replay(unittest.TestCase):
     ROWS = [{"kind": "players", "players": [{"id": 0, "name": "Ai(1)-A </script> - Set"}, {"id": 1, "name": "Ai(2)-B - Set"}]},
             {"kind": "card", "id": "7", "name": "Clone", "token": True},
             {"kind": "card", "id": "7~1", "name": "Copied", "token": True},
-            {"kind": "play", "player": 0, "log": [["TURN", "Ai(2)-B - Set waits"]]}]
+            {"kind": "play", "player": 0, "turn": 1, "log": [["TURN", "Ai(2)-B - Set waits"]]}]
 
     def recording(self, tail=""):
         folder = tempfile.TemporaryDirectory()
@@ -325,6 +398,14 @@ class Replay(unittest.TestCase):
         shorten(players, steps)
         self.assertEqual([p["name"] for p in players], ["A </script>", "B"])
         self.assertEqual(steps[0]["log"][0][1], "B waits")
+
+    def test_rounds_replace_turn_numbers(self):
+        steps = [{"turn": 0, "log": []}, {"turn": 2, "log": [["TURN", "Turn 1 (Ai(1)-A)"], ["TURN", "Turn 2 (Ai(2)-B (x))"]]},
+                 {"turn": 3, "log": [["TURN", "Turn 3 (Ai(1)-A)"], ["DAMAGE", "Turn 9 (no)"],
+                                      ["GAME_OUTCOME", "Turn 2"], ["GAME_OUTCOME", "A has won"]]}]
+        number_rounds(steps)
+        self.assertEqual([s["round"] for s in steps], [0, 1, 2])
+        self.assertEqual([e[1] for s in steps for e in s["log"]], ["Round 1 (Ai(1)-A)", "Round 1 (Ai(2)-B (x))", "Round 2 (Ai(1)-A)", "Turn 9 (no)", "A has won"])
 
     def test_deck_name_cannot_close_the_script(self):
         page = build(self.recording()).read_text()
