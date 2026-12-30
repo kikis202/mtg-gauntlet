@@ -28,12 +28,15 @@ This plays 10 games with Forge's AI in every seat. It is free and needs no accou
 
 ## Test one deck against many
 
-Put the opponents in a text file, one Archidekt link or id per line. Anything after a `#` is a note:
+Put the opponents in a text file, one Archidekt deck per line. Copy the full link from your browser, or give only the
+deck's id, which is the number in the link. Both work, and you can mix them:
 
     # my playgroup
-    https://archidekt.com/decks/27883780
-    28009052    # the fast one
-    27814567
+    https://archidekt.com/decks/27883780/klingon_fury
+    https://archidekt.com/decks/28009052    # the name at the end is optional
+    27814567                                # only the id
+
+Anything after a `#` is a note for yourself.
 
 Then give your own deck and the file:
 
