@@ -213,7 +213,7 @@ def decks_to_review(tables):
     return sorted({deck for seats, by_deck in tables for deck in seats if by_deck[deck] != "forge"})
 
 
-NOTES_HINT = "Another --reviewer can write the notes, or --no-notes plays without them."
+NOTES_HINT = "Choose who writes the notes with --reviewer, such as --reviewer codex:MODEL, or play without them with --no-notes."
 
 
 def catch_signals():
@@ -427,7 +427,7 @@ def options(argv=None):
                     "games, or 24, 36...). With --against, the first plays the tested deck and the second all others. Uses your login or key and its limits, and records the game. Put it after the links")
     ap.add_argument("--effort", default="low", choices=["low", "medium", "high"], help="how much the models think (default low)")
     ap.add_argument("--reviewer", metavar="PLAYER", help="the model that reads each deck first and notes its themes and gameplan "
-                    "for the models that play it (default claude:opus if Claude plays, otherwise the first model)")
+                    "for the models that play it: " + ", ".join(f"{p}:MODEL" for p in PROVIDERS) + " (default claude:opus)")
     ap.add_argument("--no-notes", action="store_true", help="let the models play without notes on their decks")
     ap.add_argument("--claude", metavar="MODEL", help="short for --players claude:MODEL")
     ap.add_argument("--against-forge", action="store_true", help="with --claude: short for --players claude:MODEL forge")
@@ -453,7 +453,7 @@ def options(argv=None):
     if args.reviewer == "forge":
         ap.error("Forge's AI cannot write notes; --reviewer takes a model")
     if models and not args.no_notes and not args.reviewer:
-        args.reviewer = "claude:opus" if any(m.startswith("claude:") for m in models) else models[0]
+        args.reviewer = "claude:opus"
     args.clock = (3600 if models else 600) if args.clock is None else args.clock
     args.record = args.record or bool(models)
     if min(args.games, args.jobs, args.clock, args.memory) < 1:

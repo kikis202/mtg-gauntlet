@@ -360,7 +360,7 @@ class Notes(unittest.TestCase):
         who = lambda *words: options(["1", "2", "3", "4", *words]).reviewer
         self.assertEqual([who(), who("--claude", "haiku"), who("--players", "codex:luna", "forge"), who("--players", "codex:luna", "claude:haiku"),
                           who("--claude", "haiku", "--no-notes"), who("--claude", "haiku", "--reviewer", "gemini:x")],
-                         [None, "claude:opus", "codex:luna", "claude:opus", None, "gemini:x"])
+                         [None, "claude:opus", "claude:opus", "claude:opus", None, "gemini:x"])
         for bad in (["--reviewer", "claude:opus"], ["--claude", "haiku", "--no-notes", "--reviewer", "claude:opus"],
                     ["--claude", "haiku", "--reviewer", "forge"]):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):

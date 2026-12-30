@@ -100,10 +100,14 @@ another model reads each deck, with the text of every card, and writes a short n
 key cards, what to look for in an opening hand and what to watch out for. Every model gets the note on its own deck
 and never sees the others. With `--against`, the note on your deck is also printed.
 
-Claude Opus writes the notes if Claude plays, otherwise the first model among the `--players`. Choose another with
-`--reviewer`, such as `--reviewer claude:sonnet`. It is one longer question per deck, on the same plan or key, and the
-note is kept in `~/.cache/mtg-gauntlet-dl/` until the deck or the reviewer changes. Decks that only Forge's AI plays are not read,
-because it cannot use notes.
+Claude Opus writes the notes, whoever plays. Choose another model with `--reviewer`, named like the players above:
+
+    ./gauntlet.py LINK LINK LINK LINK --players codex:gpt-6-luna --reviewer codex:gpt-6-luna
+    ./gauntlet.py LINK LINK LINK LINK --players claude:haiku --reviewer gemini:gemini-helium
+
+So without Claude Code, pick a `--reviewer` you do have, or the run stops before the first game and says so. It is
+one longer question per deck, on the reviewer's plan or key, and the note is kept in `~/.cache/mtg-gauntlet-dl/`
+until the deck or the reviewer changes. Decks that only Forge's AI plays are not read, because it cannot use notes.
 
 Whether the notes make a model play better has not been measured. Results with and without them are not comparable;
 `--no-notes` turns them off.
@@ -115,7 +119,7 @@ Whether the notes make a model play better has not been measured. Results with a
 | `--players` | `forge` | one or two players, see above |
 | `--against` | none | file with the decks to test one deck against, see above |
 | `--effort` | low | how much the models think: `low`, `medium` or `high` |
-| `--reviewer` | `claude:opus`, or the first model | who writes the notes on the decks, see above |
+| `--reviewer` | `claude:opus` | who writes the notes on the decks, see above |
 | `--no-notes` | off | let the models play without notes |
 | `-n`, `--games` | 10 | games to play |
 | `-j`, `--jobs` | 10 | games at the same time; each needs about 1.5 GB of memory |
