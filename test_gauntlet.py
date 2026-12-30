@@ -1,3 +1,5 @@
+import contextlib
+import http.client
 import io
 import json
 import tempfile
@@ -7,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from model_player import PROVIDERS, CodexSession, GeminiSession, Players, Reply, Session, letter, problem, prompt, read_answer
-from gauntlet import convert, deck_id, deck_players, parse, seat_players, seating, winning_player
+from gauntlet import convert, deck_id, deck_players, options, parse, seat_players, seating, winning_player
 from replay import build, load, shorten
 
 WIN = """Turn: Turn 31 (Ai(2)-B)
@@ -121,8 +123,11 @@ class ModelSeats(unittest.TestCase):
         lines, stats = self.ask(["no idea"] * 6, seats=(0, 0, 0))
         self.assertEqual((lines, stats["claude:haiku"]["fallbacks"]), (["fallback", "fallback", "stop"], 3))
 
-    def test_a_good_model_does_not_hide_a_dead_one(self):
+    def test_a_good_seat_does_not_hide_a_dead_one(self):
         dead = [RuntimeError("no login")] * 2
+        with mock.patch.object(self, "SEATS", ("claude:haiku",) * 4):
+            lines, _ = self.ask([*dead, "PICK: 1", *dead, "PICK: 1", *dead], seats=(0, 1, 0, 1, 0))
+            self.assertEqual(lines[-1], "stop")
         lines, stats = self.ask([*dead, "PICK: 1", *dead, "PICK: 1", *dead], seats=(0, 1, 0, 1, 0))
         self.assertEqual(lines, ["fallback", "ok\t0\t", "fallback", "ok\t0\t", "stop"])
         self.assertEqual([stats[p]["questions"] for p in self.SEATS[:2]], [3, 2])
@@ -167,11 +172,13 @@ class Gemini(unittest.TestCase):
         def urlopen(request, timeout):
             self.sent.append(json.loads(request.data))
             a = answers[min(len(self.sent), len(answers)) - 1]
+            if isinstance(a, Exception):
+                raise a
             if isinstance(a, int):
-                raise urllib.error.HTTPError("", a, "", {}, io.BytesIO(b'[{"error": {"message": "bad key"}}]'))
+                raise urllib.error.HTTPError("", a, "", {}, io.BytesIO(b'[{"error": {"message": "bad key secret-1"}}]'))
             return io.BytesIO(json.dumps(a).encode())
 
-        with mock.patch.dict("os.environ", GEMINI_API_KEY="k"), mock.patch("urllib.request.urlopen", urlopen), mock.patch("time.sleep"):
+        with mock.patch.dict("os.environ", GEMINI_API_KEY="secret-1\r"), mock.patch("urllib.request.urlopen", urlopen), mock.patch("time.sleep"):
             s = GeminiSession("helium", "low", "rules", "")
             return [s.ask(f"q{i}") for i in range(times)][-1]
 
@@ -182,9 +189,13 @@ class Gemini(unittest.TestCase):
 
     def test_it_waits_when_busy_but_not_when_refused(self):
         self.assertEqual(self.ask(429, 503, self.ANSWER).text, "PICK: 1")
-        with self.assertRaisesRegex(RuntimeError, "HTTP 400: bad key"):
+        with self.assertRaisesRegex(RuntimeError, r"HTTP 400: bad key \*\*\*$"):
             self.ask(400, self.ANSWER)
         self.assertEqual(len(self.sent), 1)
+
+    def test_a_lost_connection_is_tried_again(self):
+        for lost in (http.client.IncompleteRead(b""), ConnectionResetError("reset"), TimeoutError()):
+            self.assertEqual(self.ask(lost, self.ANSWER).text, "PICK: 1")
 
 
 class Setup(unittest.TestCase):
@@ -193,6 +204,22 @@ class Setup(unittest.TestCase):
             self.assertIn("is not a player", problem(player, "low"), player)
         with mock.patch.dict("os.environ", clear=True):
             self.assertIn("GEMINI_API_KEY", problem("gemini:helium", "low"))
+
+
+class Options(unittest.TestCase):
+    def players(self, *words):
+        with contextlib.redirect_stderr(io.StringIO()):
+            args = options(["1", "2", "3", "4", *words])
+        return args.players, args.record, args.clock
+
+    def test_who_plays(self):
+        self.assertEqual(self.players(), (["forge"], False, 600))
+        self.assertEqual(self.players("--claude", "haiku"), (["claude:haiku"], True, 3600))
+        self.assertEqual(self.players("--claude", "haiku", "--against-forge")[0], ["claude:haiku", "forge"])
+        self.assertEqual(self.players("--players", "codex:luna", "gemini:x", "-c", "60"), (["codex:luna", "gemini:x"], True, 60))
+        for bad in (["--against-forge"], ["--claude", "a", "--players", "b"], ["--players", "a", "a"], ["--players", "a", "b", "c"]):
+            with self.assertRaises(SystemExit):
+                self.players(*bad)
 
 
 class TwoPlayers(unittest.TestCase):

@@ -260,7 +260,7 @@ def available_mb():
         return None
 
 
-def main():
+def options(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("decks", nargs=4, metavar="LINK", help="Archidekt deck link or id")
     ap.add_argument("-n", "--games", type=int, default=10, help="games to play (default 10)")
@@ -275,7 +275,7 @@ def main():
     ap.add_argument("--effort", default="low", choices=["low", "medium", "high"], help="how much the models think (default low)")
     ap.add_argument("--claude", metavar="MODEL", help="short for --players claude:MODEL")
     ap.add_argument("--against-forge", action="store_true", help="with --claude: short for --players claude:MODEL forge")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     if args.against_forge and not args.claude:
         ap.error("--against-forge needs --claude")
     if args.claude and args.players:
@@ -292,6 +292,12 @@ def main():
         ap.error("games, jobs, clock and memory must be positive")
     if args.seed < 0:
         ap.error("the seed cannot be negative")
+    return args
+
+
+def main():
+    args = options()
+    models = models_in(args.players)
 
     jars = list(FORGE.glob("forge-gui-desktop-*-jar-with-dependencies.jar"))
     if len(jars) != 1 or not JAVA.exists():

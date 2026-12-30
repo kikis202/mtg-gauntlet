@@ -6,6 +6,8 @@
 Reads one question per line and answers each with one line. Every seat has its own
 conversation, so no seat learns what another one holds.
 """
+import functools
+import http.client
 import json
 import os
 import queue
@@ -169,8 +171,13 @@ class ProcessSession(Session):
                 continue
 
     def close(self):
-        self.proc.kill()
-        self.proc.wait()
+        """Ask first: an installed command can be a wrapper that has to stop the real program."""
+        self.proc.terminate()
+        try:
+            self.proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
 
 
 class ClaudeSession(ProcessSession):
@@ -209,11 +216,13 @@ class CodexSession(ProcessSession):
     """Codex's app server, with its own login. The conversation is not saved."""
     # Codex is built to run commands, and a player that could read files could read the other hands.
     OFF = ("shell_tool", "unified_exec", "apps", "plugins", "multi_agent", "browser_use", "computer_use", "image_generation",
-           "view_image", "hooks", "memories", "goals", "tool_suggest", "sleep_tool", "workspace_dependencies")
+           "view_image", "in_app_browser", "code_mode_host", "multi_agent_v2", "hooks", "memories", "goals", "tool_suggest", "sleep_tool", "workspace_dependencies")
     HARMLESS = {"userMessage", "agentMessage", "reasoning", "contextCompaction"}
 
     def __init__(self, model, effort, system, cwd):
-        super().__init__(["codex", "app-server", "-c", "project_doc_max_bytes=0", "-c", 'web_search="disabled"', "-c", "mcp_servers={}"],
+        off = [f"mcp_servers.{json.dumps(name)}.enabled=false" for name in self.servers()]
+        settings = ["project_doc_max_bytes=0", 'web_search="disabled"', "agents.enabled=false", *off]
+        super().__init__(["codex", "app-server", *(x for s in settings for x in ("-c", s))],
                          cwd, stderr=subprocess.DEVNULL)  # its errors also arrive as messages
         self.effort, self.requests = effort, 0
         try:
@@ -229,6 +238,16 @@ class CodexSession(ProcessSession):
     @staticmethod
     def missing():
         return None if shutil.which("codex") else "needs Codex: the codex command was not found"
+
+    @staticmethod
+    @functools.cache
+    def servers():
+        """The user's MCP servers. Codex can only switch them off by name."""
+        try:
+            found = subprocess.run(["codex", "mcp", "list", "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+            return [server["name"] for server in json.loads(found.stdout)]
+        except (OSError, subprocess.TimeoutExpired, ValueError, LookupError, TypeError) as e:
+            raise RuntimeError(f"cannot list Codex's MCP servers, so they cannot be switched off: {e}") from e
 
     def request(self, method, **params):
         self.requests += 1
@@ -282,7 +301,7 @@ class GeminiSession(Session):
 
     @staticmethod
     def missing():
-        return None if os.environ.get("GEMINI_API_KEY") else "needs an API key from https://aistudio.google.com/apikey in GEMINI_API_KEY"
+        return None if os.environ.get("GEMINI_API_KEY", "").strip() else "needs an API key from https://aistudio.google.com/apikey in GEMINI_API_KEY"
 
     def ask(self, text):
         messages = [*self.messages, {"role": "user", "content": text}]
@@ -296,23 +315,22 @@ class GeminiSession(Session):
         return Reply(answer, [m.get("model") or self.model], sent - cached, cached, total - sent)  # the rest is answer and thinking
 
     def post(self, body):
+        key = os.environ["GEMINI_API_KEY"].strip()
         request = urllib.request.Request(self.URL, json.dumps(body).encode(), {
-            "Authorization": "Bearer " + os.environ["GEMINI_API_KEY"], "Content-Type": "application/json", "User-Agent": "mtg-gauntlet/1.0"})
+            "Authorization": "Bearer " + key, "Content-Type": "application/json", "User-Agent": "mtg-gauntlet/1.0"})
         deadline, pause = time.monotonic() + ANSWER_TIME, 2
         while True:
             try:
-                with urllib.request.urlopen(request, timeout=max(1, deadline - time.monotonic())) as r:
-                    return json.load(r)
-            except urllib.error.HTTPError as e:
-                reason = self.reason(e.read())
-                e.close()
-                if e.code not in self.BUSY or time.monotonic() + pause > deadline:
-                    raise RuntimeError(f"HTTP {e.code}: {reason}") from e
-            except TimeoutError:
-                raise TimeoutError(f"no answer in {ANSWER_TIME} s") from None
-            except (OSError, ValueError) as e:
-                if time.monotonic() + pause > deadline:
-                    raise RuntimeError(str(e)) from e
+                try:
+                    with urllib.request.urlopen(request, timeout=max(1, deadline - time.monotonic())) as r:
+                        return json.load(r)
+                except urllib.error.HTTPError as e:
+                    with e:
+                        trouble, again = f"HTTP {e.code}: {self.reason(e.read())}", e.code in self.BUSY
+            except (OSError, ValueError, http.client.HTTPException) as e:  # also an answer that breaks off
+                trouble, again = str(e) or type(e).__name__, True
+            if not again or time.monotonic() + pause > deadline:
+                raise RuntimeError(trouble.replace(key, "***"))
             time.sleep(pause)
             pause *= 2
 
@@ -358,7 +376,7 @@ class Players:
         self.effort, self.out, self.seats = effort, Path(out), seats
         self.sessions, self.decks, self.history = {}, {}, {}
         models = [p for p in dict.fromkeys(seats) if p != "forge"]
-        self.failures = dict.fromkeys(models, 0)  # per model, or a good one would hide that another is gone
+        self.failures = [0] * len(seats)  # per seat, or a good one would hide that another is gone
         self.stats = {p: {"effort": effort, "questions": 0, "retries": 0, "fallbacks": 0, "illegal": 0, "models": [], "input_tokens": 0,
                           "cached_tokens": 0, "output_tokens": 0, "cost_usd": None, "seconds": []} for p in models}
         self.cwd = tempfile.TemporaryDirectory(prefix="gauntlet-player-")  # an empty folder: nothing to pick up
@@ -413,13 +431,13 @@ class Players:
             if picked:
                 break
         stats["seconds"].append(round(time.monotonic() - started, 2))
-        self.failures[player] = 0 if picked else self.failures[player] + 1
+        self.failures[q["seat"]] = 0 if picked else self.failures[q["seat"]] + 1
         if picked:
             self.remember(q, *picked)
             return f"ok\t{picked[0]}\t{picked[1]}"
         stats["fallbacks"] += 1
-        if self.failures[player] >= MAX_FAILURES:
-            print(f"{player} gave no usable answer {self.failures[player]} times in a row: {error or raw!r}", file=sys.stderr)
+        if self.failures[q["seat"]] >= MAX_FAILURES:
+            print(f"{player} gave no usable answer {MAX_FAILURES} times in a row: {error or raw!r}", file=sys.stderr)
             return "stop"
         return "fallback"
 
@@ -441,7 +459,9 @@ class Players:
             s["cost_usd"] = round(sum(known), 4) if known else None
             times = sorted(s.pop("seconds"))
             s["median_s"], s["total_s"] = (times[len(times) // 2] if times else 0), round(sum(times), 1)
-        self.out.write_text(json.dumps(out, indent=2))
+        part = self.out.with_suffix(".tmp")
+        part.write_text(json.dumps(out, indent=2))
+        os.replace(part, self.out)  # so nobody reads half a file
 
     def close(self):
         self.save()
