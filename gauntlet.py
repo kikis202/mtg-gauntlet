@@ -29,6 +29,8 @@ from datetime import datetime
 from itertools import permutations
 from pathlib import Path
 
+import deck_notes
+from deck_notes import ReviewError, cached, included, review, saved
 from model_player import PROVIDERS, problem
 
 ROOT = Path(__file__).resolve().parent
@@ -107,20 +109,14 @@ def forge_names():
 
 def convert(deck, known):
     """Turn Archidekt deck JSON into (name, commanders, main, problems)."""
-    # Archidekt counts the sideboard as part of the deck; Commander does not use one.
-    excluded = {c["name"] for c in deck["categories"] if not c["includedInDeck"]} | {"Sideboard"}
-    premier = {c["name"] for c in deck["categories"] if c.get("isPremier")} | {"Commander"}
     commanders, main, unknown = {}, {}, []
-    for c in deck["cards"]:
-        cats = c["categories"] or []
-        if cats and cats[0] in excluded:
-            continue
+    for c, commander in included(deck):
         name = c["card"]["oracleCard"]["name"]
         forge = known.get(name) or known.get(name.split(" // ")[0])
         if not forge:
             unknown.append(name)
             continue
-        zone = commanders if premier & set(cats) else main
+        zone = commanders if commander else main
         zone[forge] = zone.get(forge, 0) + c["quantity"]
     problems = []
     if unknown:
@@ -212,6 +208,60 @@ def winning_player(result):
     return result["players"][result["winner"] - 1] if result["winner"] else None
 
 
+def decks_to_review(tables):
+    """The decks (from 0) that a model plays in at least one game. Forge's AI cannot read notes."""
+    return sorted({deck for seats, by_deck in tables for deck in seats if by_deck[deck] != "forge"})
+
+
+NOTES_HINT = "Another --reviewer can write the notes, or --no-notes plays without them."
+
+
+def catch_signals():
+    """Treat being told to stop like Ctrl-C."""
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(sig) != signal.SIG_IGN:  # nohup asks for hangups to be ignored
+            signal.signal(sig, signal.default_int_handler)
+
+
+def write_notes(todo, decks, reviewer):
+    """Have the decks in todo reviewed, a few at a time, and add the notes."""
+    total, bad = 0, []
+    same = {}  # the same deck can be in the game twice
+    for i in todo:
+        same.setdefault(cached(decks[i]["source"], reviewer), []).append(decks[i])
+    deck_notes.stopping.clear()
+    pool = ThreadPoolExecutor(4)
+    try:
+        jobs = {pool.submit(review, group[0]["source"], reviewer): group for group in same.values()}
+        for job in as_completed(jobs):
+            try:
+                note, cost = job.result()
+                for deck in jobs[job]:
+                    deck["notes"] = note
+            except ReviewError as e:
+                cost = e.cost
+                if not deck_notes.stopping.is_set():
+                    bad.append(f"{jobs[job][0]['name']}: {reviewer} wrote no usable notes: {e}")
+                    if e.unreachable:  # the other decks would only fail the same way, slowly
+                        deck_notes.stop_all()
+            total += cost
+    except KeyboardInterrupt:
+        bad = ["Stopped."]
+    finally:
+        deck_notes.stop_all()
+        pool.shutdown(cancel_futures=True)
+    if total:
+        print(f"The notes are worth ${total:.2f} at API prices")
+    if bad:
+        sys.exit("\n".join([*bad, "No games played. Finished notes are kept. " + NOTES_HINT]))
+
+
+def note_files(seats, by_deck, out):
+    """For each seat the file with notes on its deck, or - for none."""
+    files = [out / "notes" / f"deck{deck + 1}.md" for deck in seats]
+    return [str(f) if by_deck[deck] != "forge" and f.exists() else "-" for deck, f in zip(seats, files)]
+
+
 def models_in(players):
     return [p for p in players if p != "forge"]
 
@@ -234,7 +284,7 @@ def play(game, seats, by_deck, args, jar, out):
             who = seat_players(seats, by_deck)
             # Java starts this in its own process group, so stop_all() and the time limit end it too.
             cmd += ["-Dgauntlet.player.command=" + "\n".join([sys.executable, str(ROOT / "model_player.py"), args.effort,
-                                                             str(model_stats(log_path)), *who])]
+                                                             str(model_stats(log_path)), *who, *note_files(seats, by_deck, out)])]
             cmd += ["-Dgauntlet.players=" + ",".join(who)]
         cmd += ["-cp", f"{RECORDER}:{jar}" if args.record else str(jar), "forge.view.Main",
                 "sim", "-f", "commander", "-D", str(out / "decks"),
@@ -377,6 +427,9 @@ def options(argv=None):
                     + " or forge. One plays all decks; two get two decks each, a different pair each game (fair after 12 "
                     "games, or 24, 36...). With --against, the first plays the tested deck and the second all others. Uses your login or key and its limits, and records the game. Put it after the links")
     ap.add_argument("--effort", default="low", choices=["low", "medium", "high"], help="how much the models think (default low)")
+    ap.add_argument("--reviewer", metavar="PLAYER", help="the model that reads each deck first and notes its themes and gameplan "
+                    "for the models that play it (default claude:opus if Claude plays, otherwise the first model)")
+    ap.add_argument("--no-notes", action="store_true", help="let the models play without notes on their decks")
     ap.add_argument("--claude", metavar="MODEL", help="short for --players claude:MODEL")
     ap.add_argument("--against-forge", action="store_true", help="with --claude: short for --players claude:MODEL forge")
     args = ap.parse_args(argv)
@@ -396,6 +449,12 @@ def options(argv=None):
     if len(args.players) > 2 or len(set(args.players)) < len(args.players):
         ap.error("--players takes one player, or two different ones")
     models = models_in(args.players)
+    if args.reviewer and (args.no_notes or not models):
+        ap.error("--reviewer needs a model among the --players, and no --no-notes")
+    if args.reviewer == "forge":
+        ap.error("Forge's AI cannot write notes; --reviewer takes a model")
+    if models and not args.no_notes and not args.reviewer:
+        args.reviewer = "claude:opus" if any(m.startswith("claude:") for m in models) else models[0]
     args.clock = (3600 if models else 600) if args.clock is None else args.clock
     args.record = args.record or bool(models)
     if min(args.games, args.jobs, args.clock, args.memory) < 1:
@@ -433,14 +492,29 @@ def main():
             bad = True
             print(f"{name}: {p}", file=sys.stderr)
         decks.append({"name": name, "link": f"https://archidekt.com/decks/{id_}",
-                      "commanders": list(commanders), "dck": (commanders, main_)})
-    with ThreadPoolExecutor(2) as checks:
-        for player, trouble in zip(models, checks.map(lambda p: problem(p, args.effort), models)):
+                      "commanders": list(commanders), "dck": (commanders, main_), "source": deck})
+    todo = []
+    if not bad and args.reviewer:
+        for i in decks_to_review(schedule(args, len(decks))):
+            decks[i]["notes"] = saved(decks[i]["source"], args.reviewer)
+            if not decks[i]["notes"]:
+                todo.append(i)
+    ask = [(m, args.effort) for m in models]
+    if todo and (args.reviewer, deck_notes.EFFORT) not in ask:
+        ask.append((args.reviewer, deck_notes.EFFORT))
+    with ThreadPoolExecutor(3) as checks:
+        for (player, _), trouble in zip(ask, checks.map(lambda a: problem(*a), ask)):
             if trouble:
                 bad = True
                 print(f"{player} {trouble}", file=sys.stderr)
+                if player not in models:
+                    print(f"It was to write the notes on the decks. {NOTES_HINT}", file=sys.stderr)
     if bad:
         sys.exit("No games played.")
+    if todo:
+        print(f"{args.reviewer} is reading {len(todo)} deck{'s' * (len(todo) > 1)}", flush=True)
+        catch_signals()
+        write_notes(todo, decks, args.reviewer)
 
     jobs = min(args.jobs, args.games)
     need, free = jobs * (args.memory + 300), available_mb()
@@ -449,17 +523,25 @@ def main():
 
     out = ROOT / "results" / datetime.now().strftime("%Y%m%d-%H%M%S")
     (out / "decks").mkdir(parents=True)
+    if args.reviewer:
+        (out / "notes").mkdir()
     for i, d in enumerate(decks, 1):
         (out / "decks" / f"deck{i}.dck").write_text(dck(d["name"], d["link"], *d.pop("dck")), encoding="utf-8")
         print(f"Deck {i}: {d['name']} ({' + '.join(d['commanders'])})")
+    for i, d in enumerate(decks, 1):
+        del d["source"]
+        if note := d.pop("notes", None):
+            (out / "notes" / f"deck{i}.md").write_text(note + "\n", encoding="utf-8")
+            if args.against and i == 1:
+                print(f"\nNotes on {d['name']}:\n{note}")
+    if args.reviewer:
+        print(f"\nNotes by {args.reviewer}: {out.relative_to(ROOT)}/notes/")
     print(f"\n{args.games} games, {jobs} at a time", flush=True)
     if args.against and args.games * 3 < len(decks) - 1:
         print(f"Warning: {args.games} games leave some opponents out; every one plays from {-(-(len(decks) - 1) // 3)} games up", file=sys.stderr)
 
     started, results = time.monotonic(), []
-    for sig in (signal.SIGTERM, signal.SIGHUP):
-        if signal.getsignal(sig) != signal.SIG_IGN:  # nohup asks for hangups to be ignored
-            signal.signal(sig, signal.default_int_handler)  # treat them like Ctrl-C
+    catch_signals()
     pool = ThreadPoolExecutor(jobs)
     try:
         for f in as_completed([pool.submit(play, g, *table, args, jars[0], out) for g, table in enumerate(schedule(args, len(decks)))]):

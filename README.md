@@ -90,6 +90,21 @@ Each seat has its own conversation and sees only what that player could see. If 
 Forge's AI makes that decision and the recording marks it. After three in a row from one model, the game is stopped
 and counts as an error.
 
+### Notes on the decks
+
+A player only knows its deck as a list of names, and sees what a card does once it shows up. So before the first game
+another model reads each deck, with the text of every card, and writes a short note: its themes, its gameplan, the
+key cards, what to look for in an opening hand and what to watch out for. Every model gets the note on its own deck
+and never sees the others. With `--against`, the note on your deck is also printed.
+
+Claude Opus writes the notes if Claude plays, otherwise the first model among the `--players`. Choose another with
+`--reviewer`, such as `--reviewer claude:sonnet`. It is one longer question per deck, on the same plan or key, and the
+note is kept in `~/.cache/mtg-gauntlet-dl/` until the deck or the reviewer changes. Decks that only Forge's AI plays are not read,
+because it cannot use notes.
+
+Whether the notes make a model play better has not been measured. Results with and without them are not comparable;
+`--no-notes` turns them off.
+
 ## Options
 
 | Option | Default | Meaning |
@@ -97,6 +112,8 @@ and counts as an error.
 | `--players` | `forge` | one or two players, see above |
 | `--against` | none | file with the decks to test one deck against, see above |
 | `--effort` | low | how much the models think: `low`, `medium` or `high` |
+| `--reviewer` | `claude:opus`, or the first model | who writes the notes on the decks, see above |
+| `--no-notes` | off | let the models play without notes |
 | `-n`, `--games` | 10 | games to play |
 | `-j`, `--jobs` | 10 | games at the same time; each needs about 1.5 GB of memory |
 | `-c`, `--clock` | 600, or 3600 with a model | seconds before a game is stopped |
@@ -118,6 +135,7 @@ Each run gets a folder in `results/`:
 | `game-001.jsonl` | the recorded decisions, for `replay.py` |
 | `game-001-models.json` | how many questions each model got, its tokens, time and failures |
 | `game-001-models.jsonl` | every question and answer |
+| `notes/` | the notes on the decks, unless only Forge's AI played or `--no-notes` was used |
 | `decks/` | the decks as Forge played them |
 
 A game ends as `won`, `draw`, `timeout` (clock ran out) or `error`. Forge can print a winner after its clock runs
@@ -162,6 +180,7 @@ Models give a reason for each decision. Forge's AI does not, so for its seats th
 | File | Job |
 |---|---|
 | `gauntlet.py` | fetches the decks, runs the games and counts the results |
+| `deck_notes.py` | has a model read each deck and write the note for its player |
 | `model_player.py` | turns each question into a prompt and talks to the models |
 | `recorder/` | Java that is loaded ahead of Forge's own: records decisions and asks the models |
 | `replay.py`, `replay.html` | build the page for watching a game back |
