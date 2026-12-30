@@ -55,6 +55,7 @@ public class ClaudeController extends RecordingController {
     private SpellAbility picked;
     private String pickedLabel;
     private boolean casting;
+    private final Set<String> refused = new HashSet<>(); // cards already reported by forgeWillPay
     private Cost extraCosts; // multikicker and the like, chosen so far for the spell being cast
     private String failure = ""; // told to Claude with its next choice of play
     private int mulligans;
@@ -149,7 +150,8 @@ public class ClaudeController extends RecordingController {
         List<SpellAbility> proposal = getAi().chooseSpellAbilityToPlay();
         if (proposal != null && !proposal.isEmpty()) {
             long started = System.nanoTime();
-            String label = Table.play(proposal.get(0)) + Table.targets(proposal.get(0));
+            Integer x = hasFreeX(proposal.get(0)) ? proposal.get(0).getXManaCostPaid() : null;
+            String label = Table.play(proposal.get(0)) + (x == null ? "" : " with X = " + x) + Table.targets(proposal.get(0));
             String key = label + getGame().getPhaseHandler().getPhase() + getGame().getStack().size();
             if (declined.contains(key)) {
                 Recorder.discard(d);
@@ -246,7 +248,8 @@ public class ClaudeController extends RecordingController {
             if (hasFreeX(sa)) {
                 sa.setXManaCostPaid(null); // it may hold an X from when there was more mana
             }
-            return ComputerUtilCost.canPayCost(sa, player, false) && forgeWillPay(sa);
+            return ComputerUtilCost.canPayCost(sa, player, false) && forgeWillPay(sa)
+                    && (!hasFreeX(sa) || maxX(sa) >= minX(sa));
         } catch (RuntimeException e) {
             System.err.println("Claude is not offered " + sa + ": " + e + " at " + java.util.Arrays.stream(e.getStackTrace()).filter(f -> f.getClassName().startsWith("forge.")).limit(3).toList());
             return false;
@@ -269,6 +272,9 @@ public class ClaudeController extends RecordingController {
             }
             if (!(part instanceof CostPartMana) && part.convertAmount() != null // an X is not known yet
                     && part.accept(new AiCostDecision(player, sa, false)) == null) {
+                if (refused.add(sa.getHostCard().getName())) {
+                    System.err.println("Claude is not offered " + sa.getHostCard() + ": Forge will not pay " + part);
+                }
                 return false;
             }
         }
@@ -277,7 +283,12 @@ public class ClaudeController extends RecordingController {
 
     /** Whether the player chooses X while paying, in mana or in something else such as life. */
     private static boolean hasFreeX(SpellAbility sa) {
-        return sa.getPayCosts().hasXInAnyCostPart() && "Count$xPaid".equals(sa.getSVar("X"));
+        return sa.getPayCosts() != null && sa.getPayCosts().hasXInAnyCostPart() && "Count$xPaid".equals(sa.getSVar("X"));
+    }
+
+    /** Some cards do not allow X to be 0. */
+    private static int minX(SpellAbility sa) {
+        return sa.costHasManaX() ? Math.max(0, sa.getPayCosts().getCostMana().getXMin()) : 0;
     }
 
     private int maxX(SpellAbility sa) {
@@ -292,13 +303,14 @@ public class ClaudeController extends RecordingController {
     }
 
     private void chooseX(SpellAbility sa, Recorder.Decision d) {
+        int min = minX(sa);
         int max = maxX(sa);
-        int x = 0;
-        if (max > 0) {
-            Claude.Answer a = Claude.ask(player, "number", "Choose X for " + Table.play(sa) + ".", List.of(), null, 0, max);
+        int x = min;
+        if (max > min) {
+            Claude.Answer a = Claude.ask(player, "number", "Choose X for " + Table.play(sa) + ".", List.of(), null, min, max);
             if (a == null) {
                 forgeHelps(d);
-                x = sa.costHasManaX() ? max : 0; // never all of its life, or every creature
+                x = sa.costHasManaX() ? max : min; // never all of its life, or every creature
             } else {
                 x = a.picks.get(0)[0];
             }
