@@ -64,6 +64,8 @@ def number_rounds(steps):
     for entry, m in starts:
         entry[1] = f"Round {by_turn[int(m[1])]} ({m[2]})"
     for step in steps:
+        # A finished game also logs a bare "Turn N" that is neither the round nor the turn.
+        step["log"] = [e for e in step["log"] if not (e[0] == "GAME_OUTCOME" and re.fullmatch(r"Turn \d+", e[1]))]
         step["round"] = by_turn.get(step["turn"], 0)  # 0 is before the game
 
 

@@ -401,10 +401,11 @@ class Replay(unittest.TestCase):
 
     def test_rounds_replace_turn_numbers(self):
         steps = [{"turn": 0, "log": []}, {"turn": 2, "log": [["TURN", "Turn 1 (Ai(1)-A)"], ["TURN", "Turn 2 (Ai(2)-B (x))"]]},
-                 {"turn": 3, "log": [["TURN", "Turn 3 (Ai(1)-A)"], ["DAMAGE", "Turn 9 (no)"]]}]
+                 {"turn": 3, "log": [["TURN", "Turn 3 (Ai(1)-A)"], ["DAMAGE", "Turn 9 (no)"],
+                                      ["GAME_OUTCOME", "Turn 2"], ["GAME_OUTCOME", "A has won"]]}]
         number_rounds(steps)
         self.assertEqual([s["round"] for s in steps], [0, 1, 2])
-        self.assertEqual([e[1] for s in steps for e in s["log"]], ["Round 1 (Ai(1)-A)", "Round 1 (Ai(2)-B (x))", "Round 2 (Ai(1)-A)", "Turn 9 (no)"])
+        self.assertEqual([e[1] for s in steps for e in s["log"]], ["Round 1 (Ai(1)-A)", "Round 1 (Ai(2)-B (x))", "Round 2 (Ai(1)-A)", "Turn 9 (no)", "A has won"])
 
     def test_deck_name_cannot_close_the_script(self):
         page = build(self.recording()).read_text()

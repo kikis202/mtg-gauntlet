@@ -290,7 +290,8 @@ def rounds(turns):
     """The round of the table each turn belongs to, from (turn number, player) in order.
 
     Forge numbers every player's turn. Dividing by four goes wrong once a player is out, so this counts the turns
-    of whoever has had the most. Extra turns do not start a new round.
+    of whoever has had the most. An extra turn right after that player's own does not start a new round; one taken
+    in the middle of someone else's round, which is rare, does.
     """
     taken, last, result = {}, None, {}
     for number, player in turns:
