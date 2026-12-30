@@ -195,7 +195,7 @@ final class Table {
         }
     }
 
-    /** Costs that can be paid several times. Claude is asked how often once it has picked the spell. */
+    /** Costs that can be paid several times. The model is asked how often once it has picked the spell. */
     private static String extraCost(Card c) {
         for (KeywordInterface k : c.getKeywords()) {
             String[] parts = k.getOriginal().split(":");

@@ -293,9 +293,9 @@ function drawCall() {
     kids.push(el("p", { class: "when" }, `${nameOf(s.player)}, turn ${s.turn} (${whose}), ${PHASES[s.phase] ?? s.phase.toLowerCase()}`));
   } else kids.push(el("p", { class: "when" }, s.kind === "end" ? `Turn ${s.turn}` : `${nameOf(s.player)}, before the game`));
   kids.push(el("h2", {}, headline(s)));
-  const claude = s.by === "claude";
-  if (claude && s.why) kids.push(el("p", { class: "said" }, s.why));
-  if (s.fallback) kids.push(el("p", { class: "quiet" }, "Claude gave no usable answer here, so Forge's AI decided."));
+  const model = !!s.by; // a model decided this, not Forge's AI
+  if (model && s.why) kids.push(el("p", { class: "said" }, s.why));
+  if (s.fallback) kids.push(el("p", { class: "quiet" }, `${P[me]?.model ?? "The model"} gave no usable answer here, so Forge's AI decided.`));
   if (s.helped) kids.push(el("p", { class: "quiet" }, "Forge's AI chose the targets, mode or X for this play."));
   if (s.failed) kids.push(el("p", { class: "quiet" }, "This couldn't be completed, so it was taken back."));
 
@@ -303,28 +303,28 @@ function drawCall() {
     const picked = new Set(s.chosen.map(c => c[0] + c[1] + c[2]));
     for (const c of s.chosen) if (c[3].length) kids.push(el("p", {}, `Targets: ${list(c[3].map(target))}`));
     if (s.stack.length) kids.push(el("p", {}, `In response to ${card(s.stack[0][0]).name} from ${nameOf(s.stack[0][1])}`));
-    const rows = s.considered.filter(([, code]) => !claude || code === "Offered").filter(([p]) => !picked.has(p[0] + p[1] + p[2])).map(([p, code]) => option(p[0], describe(p),
+    const rows = s.considered.filter(([, code]) => !model || code === "Offered").filter(([p]) => !picked.has(p[0] + p[1] + p[2])).map(([p, code]) => option(p[0], describe(p),
       // Forge checks the cost after this opinion and doesn't pass on the result.
       code === "Offered" ? "" :
       code === "TargetingFailed" && !/target/i.test(card(p[0]).text) ? "Turned down (draw spells: usually because its hand would get too full)" :
       code === "WillPlay" ? "Liked it but didn't take it, usually because of the cost" : WHY[code] ?? code, code));
     const seen = new Set([...s.considered.map(([p]) => p[0]), ...s.chosen.map(c => c[0])]);
     const unseen = zone(at, s.player, "Hand").filter(id => !seen.has(id));
-    kids.push(s.outOfTime && el("p", {}, "Forge passed for the AI, so this wasn't a real choice."), el("h3", {}, claude ? "Could also have played" : "Also weighed"));
-    kids.push(rows.length ? el("ol", { class: "options" }, ...rows) : el("p", { class: "quiet" }, claude ? "Nothing else." : "Nothing. " + (s.chosen.length ? "This was the first play it looked at." : "It saw no play to weigh.")));
-    if (unseen.length && !claude) kids.push(el("p", { class: "quiet" }, `Never weighed: ${list(unseen.map(id => card(id).name))}. ` +
+    kids.push(s.outOfTime && el("p", {}, "Forge passed for the AI, so this wasn't a real choice."), el("h3", {}, model ? "Could also have played" : "Also weighed"));
+    kids.push(rows.length ? el("ol", { class: "options" }, ...rows) : el("p", { class: "quiet" }, model ? "Nothing else." : "Nothing. " + (s.chosen.length ? "This was the first play it looked at." : "It saw no play to weigh.")));
+    if (unseen.length && !model) kids.push(el("p", { class: "quiet" }, `Never weighed: ${list(unseen.map(id => card(id).name))}. ` +
       (s.chosen.length ? "The AI stops at the first play it likes, or these couldn't be played now." : "These couldn't be played now, or the AI ruled them out early.")));
   }
   if (s.kind === "attack") {
     const out = new Map(s.attacks.map(a => [a[0], a[1]]));
     kids.push(el("h3", {}, "Creatures that could attack"), el("ol", { class: "options" }, ...alike(s.able.map(id =>
       [id, card(id).name, out.has(id) ? `Attacks ${target(out.get(id))}` : "Stays home", out.has(id)]))));
-    if (!claude) kids.push(el("p", { class: "quiet" }, "Forge gives no reasons for attacks."));
+    if (!model) kids.push(el("p", { class: "quiet" }, "Forge gives no reasons for attacks."));
   }
   if (s.kind === "block") {
     kids.push(el("h3", {}, "Attackers"), el("ol", { class: "options" }, ...alike(s.incoming.map(([id, d, b]) =>
       [id, `${card(id).name} attacks ${target(d)}`, b.length ? `Blocked by ${list(b.map(n => card(n).name))}` : "Not blocked", b.length > 0]))));
-    if (!claude) kids.push(el("p", { class: "quiet" }, "Forge gives no reasons for blocks."));
+    if (!model) kids.push(el("p", { class: "quiet" }, "Forge gives no reasons for blocks."));
   }
   if (s.kind !== "end") {
     const n = notes[at] ?? {}, note = el("textarea", { "aria-label": "Note", placeholder: "What would have been better?" });
@@ -393,6 +393,7 @@ function mat(i, pid, lit, big) {
   const pile = (name, ids) => ids.length ? el("details", { class: "pile" }, el("summary", {}, `${name}, ${count(ids.length, "card")}`), el("div", { class: "row" }, ...plain(ids))) : null;
   return el("section", { class: `mat seat${seat[pid]}${alive ? "" : " gone"}` },
     el("header", {}, el("span", { class: "life", style: "color:var(--ink)", "aria-label": "Life" }, String(life)), el("h3", {}, nameOf(pid)),
+      P.some(p => p.model) && el("span", {}, `Played by ${P[seat[pid]].model ?? "Forge's AI"}`),
       !alive && el("span", {}, "Out of the game"),
       alive && el("span", {}, count(mana, "untapped permanent") + " that can make mana"), el("span", {}, `${count(library, "card")} in library`),
       !big && alive && el("span", {}, `${count(hand.length, "card")} in hand`),

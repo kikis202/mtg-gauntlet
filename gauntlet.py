@@ -4,15 +4,15 @@
     ./gauntlet.py LINK LINK LINK LINK              # 10 games, 10 at a time
     ./gauntlet.py LINK LINK LINK LINK -n 40 -j 8   # 40 games, 8 at a time
     ./gauntlet.py LINK LINK LINK LINK --record     # also record the AI's decisions
-    ./gauntlet.py LINK LINK LINK LINK --claude haiku -n 4 -j 4   # Claude plays all four decks
+    ./gauntlet.py LINK LINK LINK LINK --players claude:haiku -n 4 -j 4          # Claude plays all four decks
+    ./gauntlet.py LINK LINK LINK LINK --players codex:gpt-6-luna forge -n 12    # two decks each, rotating
 
-Forge's built-in AI plays every seat of a four-player Commander game, unless --claude names a model.
+Forge's built-in AI plays every seat of a four-player Commander game, unless --players names a model.
 """
 import argparse
 import json
 import os
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -25,6 +25,8 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
+
+from model_player import PROVIDERS, problem
 
 ROOT = Path(__file__).resolve().parent
 FORGE = ROOT / "forge"
@@ -121,10 +123,10 @@ def stop_all():
                 os.killpg(proc.pid, signal.SIGKILL)
 
 
-def claude_decks(game, against_forge):
-    """The decks (from 0) Claude plays in this game. Against Forge it gets another pair each time."""
+def deck_players(game, players):
+    """Who plays each deck in this game. Two players get two decks each, another pair each time."""
     pairs = [(0, 1), (0, 2), (0, 3), (1, 2), (2, 3), (1, 3)]  # this order also evens out the seats in 12 games
-    return pairs[game % len(pairs)] if against_forge else (0, 1, 2, 3)
+    return [players[0] if deck in pairs[game % len(pairs)] else players[-1] for deck in range(4)]
 
 
 def seating(game):
@@ -132,16 +134,19 @@ def seating(game):
     return [(game + i) % 4 for i in range(4)]
 
 
-def claude_seats(game, against_forge):
-    """The seats (from 0) Claude plays in this game, as Forge numbers its players."""
-    return [i for i, deck in enumerate(seating(game)) if deck in claude_decks(game, against_forge)]
+def seat_players(game, players):
+    """Who plays in each seat, in the order Forge numbers them."""
+    decks = deck_players(game, players)
+    return [decks[deck] for deck in seating(game)]
 
 
-def winning_side(result):
+def winning_player(result):
     """Who played the winning deck, or None without a winner."""
-    if not result["winner"]:
-        return None
-    return "Claude" if result["winner"] in result["claude_decks"] else "Forge"
+    return result["players"][result["winner"] - 1] if result["winner"] else None
+
+
+def models_in(players):
+    return [p for p in players if p != "forge"]
 
 
 def play(game, args, jar, out):
@@ -159,11 +164,12 @@ def play(game, args, jar, out):
                "-Dsentry.enabled=false"]  # no crash reports to Forge's server
         if args.record:
             cmd += [f"-Dgauntlet.record={log_path.with_suffix('.jsonl')}"]
-        if args.claude:
+        if models_in(args.players):
+            who = seat_players(game, args.players)
             # Java starts this in its own process group, so stop_all() and the time limit end it too.
-            cmd += ["-Dgauntlet.claude=" + "\n".join([sys.executable, str(ROOT / "claude_player.py"), args.claude,
-                                                     args.effort, str(claude_stats(log_path))])]
-            cmd += ["-Dgauntlet.claude.seats=" + ",".join(map(str, claude_seats(game, args.against_forge)))]
+            cmd += ["-Dgauntlet.player.command=" + "\n".join([sys.executable, str(ROOT / "model_player.py"), args.effort,
+                                                             str(model_stats(log_path)), *who])]
+            cmd += ["-Dgauntlet.players=" + ",".join(who)]
         cmd += ["-cp", f"{RECORDER}:{jar}" if args.record else str(jar), "forge.view.Main",
                 "sim", "-f", "commander", "-D", str(out / "decks"),
                 "-d", *[f"deck{s + 1}.dck" for s in seats],
@@ -189,20 +195,20 @@ def play(game, args, jar, out):
     result = parse(log_path.read_text(errors="replace"), seats)
     if killed and result["status"] == "error":
         result["status"] = "timeout"
-    if args.claude:
-        result["claude_decks"] = [d + 1 for d in claude_decks(game, args.against_forge)]
+    result["players"] = deck_players(game, args.players)
+    if models := models_in(args.players):
         try:
-            result["claude"] = json.loads(claude_stats(log_path).read_text())
+            result["models"] = json.loads(model_stats(log_path).read_text())
         except (OSError, ValueError):
-            result["claude"] = None
-        if not (result["claude"] or {}).get("questions"):
-            result.update(status="error", winner=None)  # Claude never played, so it is not a Claude game
+            result["models"] = {}
+        if not all(result["models"].get(m, {}).get("questions") for m in models):
+            result.update(status="error", winner=None)  # a model never played, so the game says nothing about it
     return {"game": game + 1, "seed": seed, "seats": [s + 1 for s in seats],
             "wall_s": round(time.monotonic() - started, 1), "log": log_path.name, **result}
 
 
 def recorder_is_built():
-    """False if a source is newer than its class: an old build could quietly let Forge play for Claude."""
+    """False if a source is newer than its class: an old build could quietly let Forge play for a model."""
     for source in (ROOT / "recorder").rglob("*.java"):
         built = RECORDER / source.relative_to(ROOT / "recorder").with_suffix(".class")
         if not built.exists() or built.stat().st_mtime < source.stat().st_mtime:
@@ -210,8 +216,8 @@ def recorder_is_built():
     return True
 
 
-def claude_stats(log_path):
-    return log_path.with_name(log_path.stem + "-claude.json")
+def model_stats(log_path):
+    return log_path.with_name(log_path.stem + "-models.json")
 
 
 def parse(text, seats):
@@ -259,20 +265,29 @@ def main():
     ap.add_argument("decks", nargs=4, metavar="LINK", help="Archidekt deck link or id")
     ap.add_argument("-n", "--games", type=int, default=10, help="games to play (default 10)")
     ap.add_argument("-j", "--jobs", type=int, default=10, help="games at the same time (default 10)")
-    ap.add_argument("-c", "--clock", type=int, help="seconds before a game is stopped (default 600, with --claude 3600)")
+    ap.add_argument("-c", "--clock", type=int, help="seconds before a game is stopped (default 600, with a model 3600)")
     ap.add_argument("-s", "--seed", type=int, default=1, help="seed of the first game (default 1)")
     ap.add_argument("--memory", type=int, default=1200, help="Java heap per game in MB (default 1200)")
     ap.add_argument("--record", action="store_true", help="record the AI's plays, attacks, blocks and mulligans for replay.py")
-    ap.add_argument("--claude", metavar="MODEL", help="let this Claude model play all decks, such as haiku; uses your "
-                    "Claude Code login and its usage limits, and records the game")
-    ap.add_argument("--effort", default="low", choices=["low", "medium", "high"], help="how much Claude thinks (default low)")
-    ap.add_argument("--against-forge", action="store_true", help="with --claude: Claude plays two of the decks and "
-                    "Forge's AI the other two, a different pair each game (fair after 12 games, or 24, 36...)")
+    ap.add_argument("--players", nargs="+", metavar="PLAYER", help="who plays: " + ", ".join(f"{p}:MODEL" for p in PROVIDERS)
+                    + " or forge. One plays all decks; two get two decks each, a different pair each game (fair after 12 "
+                    "games, or 24, 36...). Uses your login or key and its limits, and records the game. Put it after the links")
+    ap.add_argument("--effort", default="low", choices=["low", "medium", "high"], help="how much the models think (default low)")
+    ap.add_argument("--claude", metavar="MODEL", help="short for --players claude:MODEL")
+    ap.add_argument("--against-forge", action="store_true", help="with --claude: short for --players claude:MODEL forge")
     args = ap.parse_args()
     if args.against_forge and not args.claude:
         ap.error("--against-forge needs --claude")
-    args.clock = (3600 if args.claude else 600) if args.clock is None else args.clock
-    args.record = args.record or bool(args.claude)
+    if args.claude and args.players:
+        ap.error("use --players or --claude, not both")
+    if args.claude:
+        args.players = [f"claude:{args.claude}"] + ["forge"] * args.against_forge
+    args.players = args.players or ["forge"]
+    if len(args.players) > 2 or len(set(args.players)) < len(args.players):
+        ap.error("--players takes one player, or two different ones")
+    models = models_in(args.players)
+    args.clock = (3600 if models else 600) if args.clock is None else args.clock
+    args.record = args.record or bool(models)
     if min(args.games, args.jobs, args.clock, args.memory) < 1:
         ap.error("games, jobs, clock and memory must be positive")
     if args.seed < 0:
@@ -285,9 +300,6 @@ def main():
     if args.record and not recorder_is_built():
         sys.exit("The recorder is missing or out of date: run ./setup.sh first")
 
-    if args.claude and not shutil.which("claude"):
-        sys.exit("--claude needs Claude Code: the claude command was not found")
-
     ids = [deck_id(link) for link in args.decks]
     known = forge_names()
     decks, bad = [], False
@@ -298,6 +310,11 @@ def main():
             print(f"{name}: {p}", file=sys.stderr)
         decks.append({"name": name, "link": f"https://archidekt.com/decks/{id_}",
                       "commanders": list(commanders), "dck": (commanders, main_)})
+    with ThreadPoolExecutor(2) as checks:
+        for player, trouble in zip(models, checks.map(lambda p: problem(p, args.effort), models)):
+            if trouble:
+                bad = True
+                print(f"{player} {trouble}", file=sys.stderr)
     if bad:
         sys.exit("No games played.")
 
@@ -323,8 +340,8 @@ def main():
             r = f.result()
             results.append(r)
             who = decks[r["winner"] - 1]["name"] if r["winner"] else f"no winner ({r['status']})"
-            if args.against_forge and r["winner"]:
-                who += f" played by {winning_side(r)}"
+            if len(args.players) > 1 and r["winner"]:
+                who += f" played by {winning_player(r)}"
             print(f"  game {r['game']:>3}: {who}, turn {r['turns']}, {r['wall_s']:.0f}s", flush=True)
     except KeyboardInterrupt:
         print("\nStopping; unfinished games are not counted", flush=True)
@@ -334,23 +351,25 @@ def main():
     results.sort(key=lambda r: r["game"])
     wall = round(time.monotonic() - started, 1)
 
-    settings = {k: v for k, v in vars(args).items() if k != "decks"}
+    settings = {k: v for k, v in vars(args).items() if k not in ("decks", "claude", "against_forge")}
     (out / "summary.json").write_text(json.dumps(
         {"forge": jars[0].name, "settings": settings, "wall_s": wall, "decks": decks, "games": results}, indent=2))
 
     print(f"\nFinished in {wall:.0f}s")
     for i, d in enumerate(decks, 1):
         print(f"  {sum(r['winner'] == i for r in results):>3} wins  {d['name']}")
-    if args.against_forge:
-        won = [winning_side(r) for r in results]
-        print(f"  Claude won {won.count('Claude')}, Forge's AI won {won.count('Forge')}")
+    if len(args.players) > 1:
+        won = [winning_player(r) for r in results]
+        print("  " + ", ".join(f"{p} won {won.count(p)}" for p in args.players))
     for status in ("draw", "timeout", "error"):
         if count := sum(r["status"] == status for r in results):
             print(f"  {count:>3} {status}")
-    if used := [r["claude"] for r in results if r.get("claude")]:
-        total = {k: sum(u[k] for u in used) for k in ("questions", "fallbacks", "cost_usd")}
-        print(f"Claude ({args.claude}): {total['questions']} decisions, Forge had to step in for {total['fallbacks']}, "
-              f"worth ${total['cost_usd']:.2f} at API prices")
+    for m in models:
+        used = [r["models"][m] for r in results if m in r["models"]]
+        total = {k: sum(u[k] or 0 for u in used) for k in ("questions", "fallbacks", "cost_usd", "input_tokens", "cached_tokens", "output_tokens")}
+        worth = (f"worth ${total['cost_usd']:.2f} at API prices" if total["cost_usd"] else
+                 f"{total['input_tokens']:,} tokens in, {total['cached_tokens']:,} cached, {total['output_tokens']:,} out")
+        print(f"{m}: {total['questions']} decisions, Forge had to step in for {total['fallbacks']}, {worth}")
     print(f"Logs: {out.relative_to(ROOT)}/")
     if stopping_early := len(results) < args.games:
         print(f"Stopped after {len(results)} of {args.games} games")

@@ -56,11 +56,11 @@ final class Recorder {
         Player player;
         String before;
         long started;
-        String why;       // Claude's reason, when Claude decided
-        boolean fallback; // Claude should have decided, but Forge's AI had to
-        boolean helped;   // the play is Claude's, but Forge's AI chose its targets, modes or X
+        String why;       // The model's reason, when the model decided
+        boolean fallback; // The model should have decided, but Forge's AI had to
+        boolean helped;   // the play is the model's, but Forge's AI chose its targets, modes or X
         boolean failed;   // the play could not be completed and was taken back
-        String targets;   // of Claude's play, noted when it chose them
+        String targets;   // of the model's play, noted when it chose them
         final Map<String, String> considered = new LinkedHashMap<>();
     }
 
@@ -101,7 +101,7 @@ final class Recorder {
         }
     }
 
-    static synchronized void byClaude(Decision d, String why, long started) {
+    static synchronized void byModel(Decision d, String why, long started) {
         if (d != null) {
             d.why = why;
             d.started = started;
@@ -115,7 +115,7 @@ final class Recorder {
         }
     }
 
-    /** The next decision was meant for Claude, but Forge's AI makes it. */
+    /** The next decision was meant for the model, but Forge's AI makes it. */
     static synchronized void nextIsFallback() {
         fallbackNext = true;
     }
@@ -145,7 +145,7 @@ final class Recorder {
         }
     }
 
-    /** Leave a decision out, for example a question Claude already answered. */
+    /** Leave a decision out, for example a question the model already answered. */
     static synchronized void discard(Decision d) {
         if (open == d) {
             open = null;
@@ -229,7 +229,7 @@ final class Recorder {
             long ms = (System.nanoTime() - d.started) / 1_000_000;
             String text = body.get(); // may write cards that are new
             line("{\"kind\":" + quote(d.kind) + ",\"player\":" + d.player.getId() + ",\"ms\":" + ms
-                    + (d.why == null ? "" : ",\"by\":\"claude\",\"why\":" + quote(d.why))
+                    + (d.why == null ? "" : ",\"by\":\"model\",\"why\":" + quote(d.why))
                     + (d.fallback ? ",\"fallback\":true" : "")
                     + (d.helped ? ",\"helped\":true" : "") + (d.failed ? ",\"failed\":true" : "")
                     + "," + d.before + changes() + "," + text + "}");
@@ -277,6 +277,7 @@ final class Recorder {
                 commanders.add(quote(c.getName()));
             }
             players.add("{\"id\":" + p.getId() + ",\"name\":" + quote(p.getName())
+                    + ",\"model\":" + (Model.name(p) == null ? "null" : quote(Model.name(p)))
                     + ",\"commanders\":" + array(commanders) + "}");
         }
         line("{\"kind\":\"players\",\"players\":" + array(players) + "}");

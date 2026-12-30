@@ -1,11 +1,13 @@
+import io
 import json
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
-from claude_player import Players, letter, prompt, read_answer
-from gauntlet import claude_decks, claude_seats, convert, deck_id, parse, seating, winning_side
+from model_player import PROVIDERS, CodexSession, GeminiSession, Players, Reply, Session, letter, problem, prompt, read_answer
+from gauntlet import convert, deck_id, deck_players, parse, seat_players, seating, winning_player
 from replay import build, load, shorten
 
 WIN = """Turn: Turn 31 (Ai(2)-B)
@@ -26,7 +28,7 @@ def question(options=3, against=None, low=0, high=1):
             "log": [], "cards": {"Bolt": "3 damage"}, "table": "Turn 1", "question": "Choose"}
 
 
-class ClaudeAnswers(unittest.TestCase):
+class Answers(unittest.TestCase):
     def test_one_choice(self):
         self.assertEqual(read_answer("PICK: 2\nWHY: It is  best.", question()), ("1", "It is best."))
         self.assertEqual(read_answer("**PICK:** **2**\n**WHY:** Best", question()), ("1", "Best"))
@@ -70,12 +72,12 @@ class ClaudeAnswers(unittest.TestCase):
         self.assertNotIn("3 damage", prompt(question(), known))
 
 
-class FakeSession:
-    """Answers from a list instead of asking Claude."""
+class FakeSession(Session):
+    """Answers from a list instead of asking a model."""
     replies, prompts, contexts = [], [], []
 
     def __init__(self, *_):
-        self.known, self.context, self.cost = set(), 0, 0.0
+        super().__init__()
 
     def ask(self, text):
         self.prompts.append(text)
@@ -83,21 +85,21 @@ class FakeSession:
         if isinstance(reply, Exception):
             raise reply
         self.context = self.contexts.pop(0) if self.contexts else 1000
-        return {"result": reply, "usage": {}, "modelUsage": {"claude-haiku-5-5": {}}}
-
-    def close(self):
-        pass
+        return Reply(reply, ["m-1"], 10, 0, 5)
 
 
-class ClaudeSeats(unittest.TestCase):
-    def ask(self, replies, contexts=(), times=1, **changes):
+class ModelSeats(unittest.TestCase):
+    SEATS = ("claude:haiku", "codex:luna", "forge", "forge")
+
+    def ask(self, replies, contexts=(), seats=(0,), **changes):
         FakeSession.replies, FakeSession.prompts, FakeSession.contexts = list(replies), [], list(contexts)
-        q = {**question(), "seat": 0, "name": "Ann", "turn": 3, "kind": "play", "deck": ["Bolt"], **changes}
-        with tempfile.TemporaryDirectory() as d, mock.patch("claude_player.Session", FakeSession):
-            players = Players("haiku", "low", Path(d) / "game-001-claude.json")
-            lines = [players.answer(q) for _ in range(times)]
+        q = {**question(), "name": "Ann", "turn": 3, "kind": "play", "deck": ["Bolt"], **changes}
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(PROVIDERS, claude=FakeSession, codex=FakeSession):
+            out = Path(d) / "game-001-models.json"
+            players = Players("low", out, self.SEATS)
+            lines = [players.answer({**q, "seat": seat}) for seat in seats]
             players.close()
-            return lines, json.loads((Path(d) / "game-001-claude.json").read_text())
+            return lines, json.loads(out.read_text())
 
     def test_an_amount_is_remembered(self):
         lines, _ = self.ask(["PICK: 0\nWHY: no"], kind="number", options=[], max=3)
@@ -105,6 +107,7 @@ class ClaudeSeats(unittest.TestCase):
 
     def test_a_bad_answer_gets_a_reminder(self):
         lines, stats = self.ask(["no idea", "PICK: 1\nWHY: ok"])
+        stats = stats["claude:haiku"]
         self.assertEqual((lines, stats["retries"], stats["fallbacks"]), (["ok\t0\tok"], 1, 0))
         self.assertNotIn("Turn 1", FakeSession.prompts[1])
 
@@ -114,32 +117,105 @@ class ClaudeSeats(unittest.TestCase):
         self.ask([TimeoutError("slow"), "PICK: 1"])
         self.assertIn("Turn 1", FakeSession.prompts[1])
 
-    def test_the_game_stops_when_claude_is_no_use(self):
-        lines, stats = self.ask(["no idea"] * 6, times=3)
-        self.assertEqual((lines, stats["fallbacks"]), (["fallback", "fallback", "stop"], 3))
+    def test_the_game_stops_when_a_model_is_no_use(self):
+        lines, stats = self.ask(["no idea"] * 6, seats=(0, 0, 0))
+        self.assertEqual((lines, stats["claude:haiku"]["fallbacks"]), (["fallback", "fallback", "stop"], 3))
+
+    def test_a_good_model_does_not_hide_a_dead_one(self):
+        dead = [RuntimeError("no login")] * 2
+        lines, stats = self.ask([*dead, "PICK: 1", *dead, "PICK: 1", *dead], seats=(0, 1, 0, 1, 0))
+        self.assertEqual(lines, ["fallback", "ok\t0\t", "fallback", "ok\t0\t", "stop"])
+        self.assertEqual([stats[p]["questions"] for p in self.SEATS[:2]], [3, 2])
+        self.assertEqual(stats["codex:luna"]["output_tokens"], 10)
 
 
-class AgainstForge(unittest.TestCase):
+class Codex(unittest.TestCase):
+    TURN = {"method": "turn/completed", "params": {"turn": {"status": "completed"}}}
+
+    def ask(self, *messages):
+        s = CodexSession.__new__(CodexSession)
+        s.requests, s.effort, s.thread, s.model, s.context = 0, "low", "t", "luna", 0
+        s.send, waiting = lambda m: None, list(messages)
+        s.receive = lambda deadline: waiting.pop(0)
+        return s.ask("hi"), s.context
+
+    @staticmethod
+    def item(**item):
+        return {"method": "item/completed", "params": {"item": item}}
+
+    def test_an_answer(self):
+        usage = {"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {"last": {
+            "totalTokens": 120, "inputTokens": 100, "cachedInputTokens": 60, "outputTokens": 20}}}}
+        reply, context = self.ask({"id": 1, "result": {}}, self.item(type="reasoning"), self.item(type="agentMessage", text="PICK: 1"), usage, self.TURN)
+        self.assertEqual((tuple(reply), context), (("PICK: 1", ["luna"], 40, 60, 20), 120))
+
+    def test_tools_and_failures_are_no_answer(self):
+        failed = {"method": "turn/completed", "params": {"turn": {"status": "failed", "error": {"message": "sign in again"}}}}
+        for messages, why in (([self.item(type="mcpToolCall")], "tool"), ([failed], "sign in again"),
+                              ([{"id": 1, "error": {"message": "no such thread"}}], "no such thread")):
+            with self.assertRaisesRegex(RuntimeError, why):
+                self.ask(*messages, self.TURN)
+
+
+class Gemini(unittest.TestCase):
+    ANSWER = {"model": "helium-1", "choices": [{"message": {"content": "PICK: 1"}}],
+              "usage": {"prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 130, "prompt_tokens_details": {"cached_tokens": 60}}}
+
+    def ask(self, *answers, times=1):
+        self.sent = []
+
+        def urlopen(request, timeout):
+            self.sent.append(json.loads(request.data))
+            a = answers[min(len(self.sent), len(answers)) - 1]
+            if isinstance(a, int):
+                raise urllib.error.HTTPError("", a, "", {}, io.BytesIO(b'[{"error": {"message": "bad key"}}]'))
+            return io.BytesIO(json.dumps(a).encode())
+
+        with mock.patch.dict("os.environ", GEMINI_API_KEY="k"), mock.patch("urllib.request.urlopen", urlopen), mock.patch("time.sleep"):
+            s = GeminiSession("helium", "low", "rules", "")
+            return [s.ask(f"q{i}") for i in range(times)][-1]
+
+    def test_it_sends_the_whole_conversation(self):
+        reply = self.ask(self.ANSWER, times=2)
+        self.assertEqual(tuple(reply), ("PICK: 1", ["helium-1"], 40, 60, 30))
+        self.assertEqual([m["content"] for m in self.sent[1]["messages"]], ["rules", "q0", "PICK: 1", "q1"])
+
+    def test_it_waits_when_busy_but_not_when_refused(self):
+        self.assertEqual(self.ask(429, 503, self.ANSWER).text, "PICK: 1")
+        with self.assertRaisesRegex(RuntimeError, "HTTP 400: bad key"):
+            self.ask(400, self.ANSWER)
+        self.assertEqual(len(self.sent), 1)
+
+
+class Setup(unittest.TestCase):
+    def test_a_player_that_cannot_play_is_named_before_the_games(self):
+        for player in ("haiku", "gpt:x", "claude:", "codex:a b", "forge", "codex:a,b"):
+            self.assertIn("is not a player", problem(player, "low"), player)
+        with mock.patch.dict("os.environ", clear=True):
+            self.assertIn("GEMINI_API_KEY", problem("gemini:helium", "low"))
+
+
+class TwoPlayers(unittest.TestCase):
+    BOTH = ["a", "b"]
+
     def test_twelve_games_are_fair(self):
-        decks, seats = [0] * 4, [0] * 4
-        for game in range(12):
-            for d in claude_decks(game, True):
-                decks[d] += 1
-            for seat in claude_seats(game, True):
-                seats[seat] += 1
-        self.assertEqual((decks, seats), ([6] * 4, [6] * 4))
-        self.assertEqual((claude_decks(5, False), claude_seats(5, False)), ((0, 1, 2, 3), [0, 1, 2, 3]))
+        for player in self.BOTH:
+            decks = [sum(deck_players(g, self.BOTH)[i] == player for g in range(12)) for i in range(4)]
+            seats = [sum(seat_players(g, self.BOTH)[i] == player for g in range(12)) for i in range(4)]
+            self.assertEqual((decks, seats), ([6] * 4, [6] * 4))
 
     def test_seats_follow_the_rotation(self):
-        self.assertEqual((seating(1), claude_decks(1, True), claude_seats(1, True)), ([1, 2, 3, 0], (0, 2), [1, 3]))
+        self.assertEqual((seating(1), deck_players(1, self.BOTH), seat_players(1, self.BOTH)),
+                         ([1, 2, 3, 0], ["a", "b", "a", "b"], ["b", "a", "b", "a"]))
+        self.assertEqual(seat_players(5, ["a"]), ["a"] * 4)
 
     def test_the_win_goes_to_whoever_played_the_deck(self):
-        # Seat 4 wins: deck 1 in the second game, which Claude plays, and deck 2 in the third, which it does not.
+        # Seat 4 wins: deck 1 in the second game, which a plays, and deck 2 in the third, which b plays.
         log = WIN.replace("Ai(1)", "Ai(0)").replace("Ai(2)", "Ai(4)")
-        for game, side in ((1, "Claude"), (2, "Forge")):
-            r = {**parse(log, seating(game)), "claude_decks": [d + 1 for d in claude_decks(game, True)]}
-            self.assertEqual((r["winner"], winning_side(r)), (seating(game)[3] + 1, side))
-        self.assertIsNone(winning_side({"winner": None, "claude_decks": [1, 2]}))
+        for game, player in ((1, "a"), (2, "b")):
+            r = {**parse(log, seating(game)), "players": deck_players(game, self.BOTH)}
+            self.assertEqual((r["winner"], winning_player(r)), (seating(game)[3] + 1, player))
+        self.assertIsNone(winning_player({"winner": None, "players": self.BOTH * 2}))
 
 
 class Parse(unittest.TestCase):

@@ -17,11 +17,12 @@ import forge.game.player.Player;
 import forge.game.zone.ZoneType;
 
 /**
- * Asks claude_player.py, which runs one Claude session per seat. One question and one answer per line:
- * JSON out, and back "ok TAB picks TAB reason", "fallback" (no usable answer) or "stop" (Claude is gone).
+ * Asks model_player.py, which keeps one conversation per seat. One question and one answer per line:
+ * JSON out, and back "ok TAB picks TAB reason", "fallback" (no usable answer) or "stop" (the model is gone).
  */
-final class Claude {
-    private static final String COMMAND = System.getProperty("gauntlet.claude");
+final class Model {
+    private static final String COMMAND = System.getProperty("gauntlet.player.command");
+    private static final String[] SEATS = System.getProperty("gauntlet.players", "").split(","); // such as codex:gpt-6-luna or forge
 
     private static BufferedWriter out;
     private static BufferedReader in;
@@ -33,15 +34,15 @@ final class Claude {
         String why;
     }
 
-    private Claude() { }
+    private Model() { }
 
-    /** Whether Claude plays this seat: all of them, or those in gauntlet.claude.seats, counted from 0. */
-    static boolean plays(Player p) {
-        String seats = System.getProperty("gauntlet.claude.seats");
-        return COMMAND != null && (seats == null || List.of(seats.split(",")).contains(String.valueOf(p.getId())));
+    /** Which model plays this seat, or null if Forge's AI does. */
+    static String name(Player p) {
+        String name = COMMAND != null && p.getId() < SEATS.length ? SEATS[p.getId()] : "forge";
+        return name.equals("forge") ? null : name;
     }
 
-    /** Null means Claude gave no usable answer, so Forge's AI has to decide. */
+    /** Null means the model gave no usable answer, so Forge's AI has to decide. */
     static synchronized Answer ask(Player me, String kind, String question, List<String> options, List<String> against, int min, int max) {
         try {
             if (out == null) {
@@ -61,7 +62,7 @@ final class Claude {
                     + ",\"deck\":" + strings(deck(me)) + ",\"cards\":{" + String.join(",", texts) + "}}");
             String line = in.readLine();
             if (line == null || line.equals("stop")) {
-                System.err.println("Claude stopped answering, so this game does not count");
+                System.err.println("The model stopped answering, so this game does not count");
                 System.exit(3);
             }
             if (line.equals("fallback")) {
@@ -77,21 +78,21 @@ final class Claude {
             }
             return a;
         } catch (IOException e) {
-            System.err.println("Claude stopped answering, so this game does not count: " + e);
+            System.err.println("The model stopped answering, so this game does not count: " + e);
             System.exit(3);
             return null;
         }
     }
 
     /** The answer could be read but the rules do not allow it. After the last try, Forge's AI decides. */
-    static synchronized void illegal(boolean last) {
+    static synchronized void illegal(Player me, boolean last) {
         if (last) {
             Recorder.nextIsFallback();
         }
         try {
-            send("{\"illegal\":true,\"last\":" + last + "}");
+            send("{\"illegal\":true,\"seat\":" + me.getId() + ",\"last\":" + last + "}");
         } catch (IOException e) {
-            System.err.println("Claude: " + e);
+            System.err.println("The model: " + e);
         }
     }
 
